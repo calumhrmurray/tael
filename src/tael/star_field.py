@@ -20,7 +20,7 @@ import galsim
 import numpy as np
 from scipy.ndimage import map_coordinates
 
-from shapepipe.modules.psfex_reg_package import psfex_reg as reg
+from tael import psfex_reg as reg
 
 ARCMIN = 0.187 / 60  # arcmin per pixel
 GRID_NX, GRID_NY = 9, 19  # nodes 0.8 arcmin apart, edges included

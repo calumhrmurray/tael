@@ -25,12 +25,12 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.optimize import minimize
 
-from shapepipe.modules.jax_psf_package.render import (
+from tael.render import (
     STAR_BUCKETS,
     next_bucket,
     stamp_lie_derivatives,
 )
-from shapepipe.modules.psfex_reg_package import psfex_reg as R
+from tael import psfex_reg as R
 
 jax.config.update("jax_enable_x64", True)
 

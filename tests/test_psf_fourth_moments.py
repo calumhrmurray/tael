@@ -29,9 +29,9 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from shapepipe.modules.psfex_interp_package.psfex_interp import (
-    PSFExInterpolator,
+from tael.evaluate import (
     _fourth_moments,
+    compute_psf_shapes_batch,
 )
 
 # Column layout of psf_shapes / star_shapes.
@@ -58,21 +58,17 @@ def render(profile, wcs):
 
 
 def psf_row(profile, wcs):
-    """Run the real ``_get_psfshapes`` on one stamp; return its shape row."""
-    interp = object.__new__(PSFExInterpolator)
-    interp.interp_PSFs = [render(profile, wcs)]
-    interp._get_psfshapes([wcs])
-    return interp.psf_shapes[0]
+    """Run ``compute_psf_shapes_batch`` on one stamp; return its HSM row."""
+    return compute_psf_shapes_batch([render(profile, wcs)], [wcs])[0]
 
 
 def star_row(profile, wcs, mask=None):
-    """Run the real ``_get_starshapes`` on one star vignet; return its row."""
+    """Run ``compute_psf_shapes_batch`` on one star vignet; return its HSM row."""
     stamp = render(profile, wcs)
     if mask is not None:
         stamp = np.where(mask, -1e30, stamp)
-    interp = object.__new__(PSFExInterpolator)
-    interp._get_starshapes(np.array([stamp]), [wcs])
-    return interp.star_shapes[0]
+    badpix = np.array([stamp <= -1e29])
+    return compute_psf_shapes_batch(np.array([stamp]), [wcs], badpix=badpix)[0]
 
 
 # Sum of two coaxial Gaussians of different ellipticity: not elliptically
@@ -348,10 +344,7 @@ def test_masked_pixels_are_zeroed_before_fourth_moment_sum():
 
 def test_hsm_failure_fills_sentinels():
     """A flat stamp fails HSM: FLAG is set, spin-2 filled with 0, rho4 = -1."""
-    interp = object.__new__(PSFExInterpolator)
-    interp.interp_PSFs = [np.zeros((21, 21))]
-    interp._get_psfshapes([make_wcs(0.0)])
-    row = interp.psf_shapes[0]
+    row = compute_psf_shapes_batch([np.zeros((21, 21))], [make_wcs(0.0)])[0]
     assert int(row[3]) == 1  # FLAG
     assert row[M4_1] == 0.0
     assert row[M4_2] == 0.0

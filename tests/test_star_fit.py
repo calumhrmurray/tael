@@ -6,10 +6,10 @@ from pathlib import Path
 import numpy as np
 from astropy.io import fits
 
-from shapepipe.modules.jax_psf_package import pipeline as jax_pipe
-from shapepipe.modules.psfex_interp_package.psfex_interp import PSFExInterpolator
-from shapepipe.modules.psfex_reg_package import psfex_reg as reg
-from shapepipe.modules.psfex_reg_package import star_fit as sf_fit
+from tael import pipeline as jax_pipe
+from tael import psfex_reg as reg
+from tael import star_fit as sf_fit
+from tael.evaluate import compute_psf_shapes_batch, local_wcs_list
 
 def _write_star_ldac(
     path: Path,
@@ -159,18 +159,27 @@ def test_star_fit_rebuilds_the_fit_and_its_residuals(tmp_path):
 
     # The match to the validation stars, and the size component in HSM_T [arcsec^2] units
     # (shear_psf_leakage.left_out.ExposureFit's ra, dec, row, P, u).
-    tables = []
-    for ccd, psf_p, te_p in zip(ccds, psf_paths, paths[10]):
-        PSFExInterpolator(
-            str(psf_p), te_p, str(tmp_path), f"-2236653-{ccd}", logging.getLogger("test_val"),
-            pos_params=["XWIN_IMAGE", "YWIN_IMAGE"], star_thresh=10, chi2_thresh=10,
-        ).process_validation()
-        tables.append(fits.getdata(tmp_path / f"validation_psf-2236653-{ccd}.fits", 2))
-    cat_t = np.concatenate([t["HSM_T_STAR"] for t in tables])
+    from astropy.wcs import WCS as AstropyWCS
+
+    cat_ccds, cat_xs, cat_ys, cat_ts = [], [], [], []
+    for ccd, te_p in zip(ccds, paths[10]):
+        dat = fits.getdata(te_p, 2)
+        cards = fits.getdata(te_p, 1)["Field Header Card"][0]
+        hdr = fits.Header.fromstring("".join(c.ljust(80) for c in cards))
+        x = np.asarray(dat["XWIN_IMAGE"], dtype=np.float64)
+        y = np.asarray(dat["YWIN_IMAGE"], dtype=np.float64)
+        vignet = np.asarray(dat["VIGNET"], dtype=np.float64)
+        wcss = local_wcs_list(AstropyWCS(hdr), np.column_stack([x, y]))
+        shapes = compute_psf_shapes_batch(vignet, wcss, badpix=(vignet <= -1e29))
+        cat_ccds.append(np.full(len(x), ccd))
+        cat_xs.append(x)
+        cat_ys.append(y)
+        cat_ts.append(2.0 * shapes[:, 2] ** 2)
+    cat_t = np.concatenate(cat_ts)
     ef = sf_fit.load_exposure_fit(
-        stars, meta, cat_ccd=np.repeat(ccds, [len(t) for t in tables]),
-        cat_x=np.concatenate([t["X"] for t in tables]),
-        cat_y=np.concatenate([t["Y"] for t in tables]), cat_t_star=cat_t,
+        stars, meta, cat_ccd=np.concatenate(cat_ccds),
+        cat_x=np.concatenate(cat_xs),
+        cat_y=np.concatenate(cat_ys), cat_t_star=cat_t,
     )
     assert set(ef) == {"ra", "dec", "row", "P", "u"}
     held_out = ef["row"] >= 0

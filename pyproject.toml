@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tael"
+version = "0.1.0"
+description = "Multi-CCD chromatic pixel-PSF modelling (joint focal-plane polynomial + Fisher Gaussian process) and evaluation."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Cail Daley" },
+    { name = "Calum Murray", email = "calumhrmurray@gmail.com" },
+    { name = "ShapePipe / CosmoStat contributors" },
+]
+keywords = ["astronomy", "astrophysics", "weak-lensing", "psf", "jax", "gaussian-process"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "astropy>=5.0",
+    "jax>=0.4.30",
+    "numba>=0.59",
+]
+
+[project.optional-dependencies]
+hsm = ["galsim>=2.4"]
+gaia = ["h5py>=3.8", "hpgeom>=1.0"]
+dev = ["pytest>=7.0", "galsim>=2.4", "h5py>=3.8", "hpgeom>=1.0"]
+
+[project.urls]
+Homepage = "https://github.com/calumhrmurray/tael"
+Repository = "https://github.com/calumhrmurray/tael"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tael"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -43,12 +43,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from shapepipe.modules.jax_psf_package.chromatic import (
+from tael.chromatic import (
     ChromaticConfig,
     resolve_exposure_chromatic,
 )
-from shapepipe.modules.jax_psf_package.data import ExposureData
-from shapepipe.modules.jax_psf_package.gp_kernel import (
+from tael.data import ExposureData
+from tael.gp_kernel import (
     BF_X_FAINT,
     build_geometry_arrays,
     flux_and_smooth_var_jax,
@@ -57,7 +57,7 @@ from shapepipe.modules.jax_psf_package.gp_kernel import (
     schur_fisher_core3_padded,
     solve_stage2_fisher_gp,
 )
-from shapepipe.modules.jax_psf_package.render import (
+from tael.render import (
     CCD_STAR_BUCKETS,
     N_CCDS_FULL,
     STAR_BUCKETS,
@@ -77,8 +77,8 @@ from shapepipe.modules.jax_psf_package.render import (
     solve_weighted_pixel_image_cg_with_mats,
     stamp_lie_derivatives,
 )
-from shapepipe.modules.psfex_reg_package import psfex_reg as R
-from shapepipe.modules.psfex_reg_package import star_fit
+from tael import psfex_reg as R
+from tael import star_fit
 
 jax.config.update("jax_enable_x64", True)
 

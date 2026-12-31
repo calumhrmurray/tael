@@ -13,10 +13,10 @@ import time
 from pathlib import Path
 from typing import Dict, Optional, Sequence
 
-from shapepipe.utilities import jax_cache, threads
+from tael import _runtime
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-if os.environ.get("SP_NGMIX_SERVER") or not threads.jax_gpu_visible():
+if os.environ.get("SP_NGMIX_SERVER") or not _runtime.jax_gpu_visible():
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import jax
@@ -24,29 +24,29 @@ import jax.numpy as jnp
 import numpy as np
 from astropy.io import fits
 
-from shapepipe.modules.jax_psf_package.chromatic import (
+from tael.chromatic import (
     REF_BLN_MEAN_PSF_STAR,
     REF_VDCR_MEAN_PSF_STAR,
     V_DCR_REF_ARCSEC2,
     ChromaticConfig,
     resolve_exposure_chromatic,
 )
-from shapepipe.modules.jax_psf_package.colour_term import (
+from tael.colour_term import (
     GAIA_STAR_COLOUR_TABLE,
     gaia_star_spectral_moments,
     load_exposure_gaia_colours,
 )
-from shapepipe.modules.jax_psf_package.data import (
+from tael.data import (
     EmptyExposureError,
     ExposureData,
     load_exposure_from_files,
 )
-from shapepipe.modules.jax_psf_package.gp_kernel import (
+from tael.gp_kernel import (
     BF_X_FAINT,
     flux_linear_bf_coord,
     solve_stage2_fisher_gp,
 )
-from shapepipe.modules.jax_psf_package.pixel_field import (
+from tael.pixel_field import (
     Rung2NonAffineConfig,
     _basis_moments_chunked,
     fit_2d_bf_stamp_stage1,
@@ -55,12 +55,12 @@ from shapepipe.modules.jax_psf_package.pixel_field import (
     select_stars_against_golden_psf,
     without_leftover_sky,
 )
-from shapepipe.modules.jax_psf_package.render import (
+from tael.render import (
     N_CCDS_FULL,
     model_basis_derivatives,
     render_stage2_with_mats,
 )
-from shapepipe.modules.psfex_interp_package.psfex_interp import (
+from tael.evaluate import (
     GALAXY_REFERENCE_FLUX_SLOT,
     GALAXY_SLOT,
     HELD_OUT_SLOT,
@@ -68,12 +68,12 @@ from shapepipe.modules.psfex_interp_package.psfex_interp import (
     N_STAR_FIELD_SLOTS,
     on_ccd_grid,
 )
-from shapepipe.modules.psfex_reg_package import psfex_reg as R
-from shapepipe.modules.psfex_reg_package import star_field as sf
-from shapepipe.modules.psfex_reg_package import star_fit as sf_fit
+from tael import psfex_reg as R
+from tael import star_field as sf
+from tael import star_fit as sf_fit
 
 jax.config.update("jax_enable_x64", True)
-jax_cache.use()
+_runtime.use_jax_cache()
 
 # Exact MegaCam native CCD polynomial standardization matching R.ccd_coordinates
 MEGACAM_POLZERO1: float = R.XC
@@ -603,8 +603,8 @@ def resolve_jax_device(backend: str = "auto"):
         raise ValueError(
             f"Unsupported JAX PSF backend={backend!r}; expected 'auto', 'gpu', or 'cpu'"
         )
-    if norm == "cpu" or not threads.jax_gpu_visible():
-        threads.start_jax_on_cpu()
+    if norm == "cpu" or not _runtime.jax_gpu_visible():
+        _runtime.start_jax_on_cpu()
     if norm == "cpu":
         return "cpu", jax.devices("cpu")[0]
     try:

@@ -30,7 +30,7 @@ import numpy as np
 from astropy.io import fits
 from scipy.linalg import solve_triangular
 
-from shapepipe.modules.psfex_reg_package import psfex_reg as reg
+from tael import psfex_reg as reg
 
 ARCMIN = 0.187 / 60.0  # arcmin per MegaCam pixel
 STAR_FIT_HDU = "STAR_FIT"

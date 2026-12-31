@@ -21,8 +21,28 @@ from typing import Optional
 import numpy as np
 from scipy.spatial import cKDTree
 
-from shapepipe.modules.psfex_reg_package import psfex_reg as R
-from shapepipe.utilities.gaia import stars_near
+from tael import psfex_reg as R
+
+def _stars_near_h5(path, ra, dec, columns):
+    """Read stars near (ra, dec) from a HEALPix-indexed HDF5 Gaia table."""
+    import h5py
+    import hpgeom
+
+    with h5py.File(path) as table:
+        nside = int(table.attrs["healpix_nside"])
+        own = np.unique(hpgeom.angle_to_pixel(nside, ra, dec, nest=True))
+        pixels = np.union1d(own, hpgeom.neighbors(nside, own, nest=True))
+        pixels = pixels[pixels >= 0]
+        if not np.isin(pixels, table["footprint_pix6"][:]).any():
+            raise ValueError(
+                f"{path} does not cover RA {ra.min():.3f} to {ra.max():.3f}, "
+                f"Dec {dec.min():.3f} to {dec.max():.3f}"
+            )
+        first = table["hpx6_offsets"][:]
+        return [
+            np.concatenate([table[c][first[p]:first[p + 1]] for p in pixels])
+            for c in columns
+        ]
 
 ARCMIN_PER_PIX: float = 0.187 / 60.0
 LAM_REF_NM: float = 644.20
@@ -108,7 +128,7 @@ def _vdcr_from_bln(b_ln: np.ndarray) -> np.ndarray:
 
 FAINT_STAR_MAG_VDCR = _vdcr_from_bln(FAINT_STAR_MAG_BLN)
 
-from shapepipe.modules.jax_psf_package._galaxy_colour_tables import (
+from tael._galaxy_colour_tables import (
     GALAXY_MAG_BLN,
     GALAXY_MAG_BLN_HSC_G,
     GALAXY_MAG_BLN_HSC_Z,
@@ -397,7 +417,7 @@ def _read_gaia_table(
     survey-wide table (``.h5``), or all of a simulation's (``.npz``)."""
     names = ["ra", "dec", "bp_rp"]
     if path.suffix == ".h5":
-        return stars_near(path, ra, dec, names)
+        return _stars_near_h5(path, ra, dec, names)
     with np.load(path) as z:
         return tuple(np.asarray(z[name], dtype=np.float64) for name in names)
 

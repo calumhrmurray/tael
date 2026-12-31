@@ -28,11 +28,11 @@ from typing import Optional
 import jax.numpy as jnp
 import numpy as np
 
-from shapepipe.modules.jax_psf_package.render import (
+from tael.render import (
     jax_adaptive_moments,
     render_lanczos_batch,
 )
-from shapepipe.modules.jax_psf_package.colour_term import (
+from tael.colour_term import (
     LAM_REF_NM as LAM_REF_NM,
     MAUNAKEA_LAT_DEG as MAUNAKEA_LAT_DEG,
     MEAN_STAR_BLN_644 as REF_BLN_MEAN_PSF_STAR,  # noqa: F401

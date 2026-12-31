@@ -16,10 +16,10 @@ from typing import Dict, Optional, Sequence
 import numpy as np
 from astropy.io import fits
 
-from shapepipe.modules.psfex_interp_package.psfex_interp import (
+from tael.evaluate import (
     sextractor_vignet_offsets,
 )
-from shapepipe.modules.psfex_reg_package import psfex_reg as R
+from tael import psfex_reg as R
 
 ARCMIN = 0.187 / 60.0  # arcmin per MegaCam pixel
 DEFAULT_MAX_STARS_PER_CCD = 200
@@ -167,7 +167,7 @@ def _vignet_valid_mask(
 
 def read_star_fits(source: str | Path | bytes, flag: int = CERTAIN) -> Optional[dict]:
     """Read one CCD's star FITS_LDAC catalogue from a path or raw bytes: the stars whose ``GAIA_BINARY`` is ``flag``."""
-    from shapepipe.modules.jax_psf_package.chromatic import exposure_geometry_from_header
+    from tael.chromatic import exposure_geometry_from_header
 
     opener = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
     with fits.open(opener) as hdul:

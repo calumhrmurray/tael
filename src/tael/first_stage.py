@@ -33,17 +33,17 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from shapepipe.modules.jax_psf_package.data import load_exposure
-from shapepipe.modules.jax_psf_package.pipeline import default_nonaffine_config
-from shapepipe.modules.jax_psf_package.render import (
+from tael.data import load_exposure
+from tael.pipeline import default_nonaffine_config
+from tael.render import (
     STAR_BUCKETS,
     jax_adaptive_moments,
     next_bucket,
 )
-from shapepipe.modules.jax_psf_package.pixel_field import (
+from tael.pixel_field import (
     fit_rung2_nonaffine_exposure,
 )
-from shapepipe.modules.psfex_reg_package import star_field, star_fit
+from tael import star_field, star_fit
 
 CONFIGS = {
     "stack5": default_nonaffine_config,
