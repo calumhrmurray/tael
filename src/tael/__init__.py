@@ -1,49 +1,64 @@
 """Multi-CCD chromatic pixel-PSF modelling and evaluation.
 
-Extracted from ShapePipe (https://github.com/CosmoStat/shapepipe).
+Top-level attributes are loaded lazily so lightweight submodules (such as
+``tael.evaluate``, ``tael.colour_term``, and ``tael.psfex_reg``) can be
+imported without initialising JAX.
 """
 
-from .chromatic import ChromaticConfig, resolve_exposure_chromatic
-from .colour_term import (
-    evaluate_chromatic_3_from_header,
-    gaia_star_spectral_moments,
-    galaxy_fallback_spectral_moments,
-    predict_physical_chromatic_moments,
-)
-from .data import ExposureData, load_exposure_from_files, load_exposure_from_tar
-from .evaluate import (
-    compute_psf_shapes_batch,
-    evaluate_galaxy_psf,
-    evaluate_psfex,
-    native_psf_stamps,
-    star_field_stamps,
-)
-from .pipeline import (
-    default_nonaffine_config,
-    jax_nonaffine_star_fields,
-    run_standalone_rung2_exposure,
-)
-from .pixel_field import Rung2NonAffineConfig, fit_rung2_nonaffine_exposure, fit_rung2_stage1
+import importlib
 
-__all__ = [
-    "ChromaticConfig",
-    "ExposureData",
-    "Rung2NonAffineConfig",
-    "compute_psf_shapes_batch",
-    "default_nonaffine_config",
-    "evaluate_chromatic_3_from_header",
-    "evaluate_galaxy_psf",
-    "evaluate_psfex",
-    "fit_rung2_nonaffine_exposure",
-    "fit_rung2_stage1",
-    "gaia_star_spectral_moments",
-    "galaxy_fallback_spectral_moments",
-    "jax_nonaffine_star_fields",
-    "load_exposure_from_files",
-    "load_exposure_from_tar",
-    "native_psf_stamps",
-    "predict_physical_chromatic_moments",
-    "resolve_exposure_chromatic",
-    "run_standalone_rung2_exposure",
-    "star_field_stamps",
-]
+_EXPORTS = {
+    "ChromaticConfig": ("tael.chromatic", "ChromaticConfig"),
+    "ExposureData": ("tael.data", "ExposureData"),
+    "Rung2NonAffineConfig": ("tael.pixel_field", "Rung2NonAffineConfig"),
+    "compute_psf_shapes_batch": ("tael.evaluate", "compute_psf_shapes_batch"),
+    "default_nonaffine_config": ("tael.pipeline", "default_nonaffine_config"),
+    "evaluate_chromatic_3_from_header": (
+        "tael.colour_term",
+        "evaluate_chromatic_3_from_header",
+    ),
+    "evaluate_galaxy_psf": ("tael.evaluate", "evaluate_galaxy_psf"),
+    "evaluate_psfex": ("tael.evaluate", "evaluate_psfex"),
+    "fit_rung2_nonaffine_exposure": (
+        "tael.pixel_field",
+        "fit_rung2_nonaffine_exposure",
+    ),
+    "fit_rung2_stage1": ("tael.pixel_field", "fit_rung2_stage1"),
+    "gaia_star_spectral_moments": (
+        "tael.colour_term",
+        "gaia_star_spectral_moments",
+    ),
+    "galaxy_fallback_spectral_moments": (
+        "tael.colour_term",
+        "galaxy_fallback_spectral_moments",
+    ),
+    "jax_nonaffine_star_fields": ("tael.pipeline", "jax_nonaffine_star_fields"),
+    "load_exposure_from_files": ("tael.data", "load_exposure_from_files"),
+    "load_exposure_from_tar": ("tael.data", "load_exposure_from_tar"),
+    "native_psf_stamps": ("tael.evaluate", "native_psf_stamps"),
+    "predict_physical_chromatic_moments": (
+        "tael.colour_term",
+        "predict_physical_chromatic_moments",
+    ),
+    "resolve_exposure_chromatic": (
+        "tael.chromatic",
+        "resolve_exposure_chromatic",
+    ),
+    "run_standalone_rung2_exposure": (
+        "tael.pipeline",
+        "run_standalone_rung2_exposure",
+    ),
+    "star_field_stamps": ("tael.evaluate", "star_field_stamps"),
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        mod_name, attr = _EXPORTS[name]
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
