@@ -6,13 +6,13 @@ the PSF between the stars:
 ``STAR_FIELD``
     The correction ``(dg1, dg2, dT/T)``, in the pixel frame, on a grid spanning the CCD,
     ``(4, 3, GRID_NY, GRID_NX)``, one index per ``*_SLOT`` of
-    :mod:`~shapepipe.modules.psfex_interp_package.psfex_interp`. A fourth component is
+    :mod:`~tael.evaluate`. A fourth component is
     the brighter-fatter effect's own stamp.
 ``STAR_FIELD_STAMPS``
     The derivative of the CCD's model stamp with respect to each of them,
     ``(3, n_model, n_model)``.
 
-:func:`~shapepipe.modules.psfex_interp_package.psfex_interp.star_field_stamps`
+:func:`~tael.evaluate.star_field_stamps`
 adds their product to the model stamps wherever the PSF is evaluated.
 """
 

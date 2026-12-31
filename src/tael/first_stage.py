@@ -14,7 +14,7 @@ fold it compares
 The difference is to be added to the rho statistics of pairs left out. It is a
 property of the PSF model: measure it once per version, on about 80 exposures.
 
-    python -m shapepipe.modules.jax_psf_package.first_stage \
+    python -m tael.first_stage \
         --prior stack5 --out DIR [--part K/N] EXPOSURE...
 
 An EXPOSURE is a tar or a directory of ``star_split_ratio_*`` star catalogues.

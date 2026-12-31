@@ -9,10 +9,7 @@ This module computes the PSFs from a PSFEx model at several galaxy positions.
 import functools
 import glob
 import math
-import multiprocessing
 import os
-import sys
-import threading
 
 import numpy as np
 from astropy.io import fits
@@ -224,7 +221,7 @@ def star_field_stamps(hdu_list, pos, slot=GALAXY_SLOT):
     The ``.psf`` file holds the correction to the model's ``(g1, g2, ln T)`` on
     a grid (``STAR_FIELD``, one ``slot`` per ``*_SLOT`` constant) and
     the stamp's derivatives with respect to them (``STAR_FIELD_STAMPS``); see
-    :mod:`~shapepipe.modules.psfex_reg_package.star_field`.
+    :mod:`~tael.star_field`.
 
     A given model (``SP_GIVEN_PSF_DIR``) may hold only slots 0 and 1, or 0 to 2.
     Slots 2 and 3 are slots 0 and 1 at another flux, so a model without flux
@@ -827,11 +824,11 @@ def true_psf_path(exp_name, ccd):
 def _load_psfex_cached(dotpsfpath, mtime_ns, size):
     """Read and cache one PSFEx ``.psf`` file's header, basis and star-field arrays."""
     with fits.open(dotpsfpath) as hdu_list:
-        tael = hdu_list[1]
-        hdr = tael.header.copy()
+        hdu = hdu_list[1]
+        hdr = hdu.header.copy()
         basis = (
-            np.array(tael.data)[0][0].copy()
-            if tael.data is not None and len(tael.data) > 0
+            np.array(hdu.data)[0][0].copy()
+            if hdu.data is not None and len(hdu.data) > 0
             else None
         )
         sf_grids = (

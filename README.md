@@ -2,7 +2,7 @@
 
 Multi-CCD chromatic pixel-PSF modelling and evaluation for astronomical exposures.
 
-Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`modules/jax_psf_package/`, `modules/psfex_reg_package/`, and the evaluation core of `modules/psfex_interp_package/`) with full git history preserved. Almost all of the PSF model, Gaussian process residual field, brighter-fatter term, and chromatic evaluation were written by **Cail Daley**, building on earlier ShapePipe / CosmoStat PSF infrastructure by **Martin Kilbinger**, **Sacha Guerrini**, **Samuel Farrens**, and **Calum Murray**.
+Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`modules/jax_psf_package/`, `modules/psfex_reg_package/`, and the evaluation core of `modules/psfex_interp_package/`) with full git history preserved. Almost all of the PSF model, Gaussian process residual field, brighter-fatter term, and chromatic evaluation were written by **Cail Daley**, building on earlier ShapePipe / CosmoStat PSF infrastructure by **Martin Kilbinger**, **Morgan Schmitz**, **Axel Guinot**, **Sacha Guerrini**, **Samuel Farrens**, and **Calum Murray**.
 
 ## What it does
 

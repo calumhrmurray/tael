@@ -87,7 +87,7 @@ def render_lanczos_batch(
     """Resample ``(N, n_model, n_model)`` model stamps to native ``(N, n_native, n_native)``.
 
     With ``a=3`` and ``n_native = int(n_model * sampling) | 1``, matches
-    :func:`shapepipe.modules.psfex_interp_package.psfex_interp.native_psf_stamps`
+    :func:`tael.evaluate.native_psf_stamps`
     to machine precision.
     """
     n_model = psfs.shape[-1]

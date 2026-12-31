@@ -2,7 +2,7 @@
 
 Cover the spin-2 fourth-moment combinations (``HSM_M4_1_*`` / ``HSM_M4_2_*``)
 and galsim's spin-0 ``moments_rho4`` (``HSM_RHO4_*``) added to the PSFEx-interp
-sky-coordinate shape measurement (:mod:`shapepipe.modules.psfex_interp_package`).
+sky-coordinate shape measurement (:mod:`tael.evaluate`).
 
 The measurement whitens the object by its own second-moment matrix, so the
 predictions are analytic for elliptically-symmetric profiles:
