@@ -1,10 +1,4 @@
-"""PSFEX INTERPOLATION SCRIPT.
-
-This module computes the PSFs from a PSFEx model at several galaxy positions.
-
-:Authors: Morgan Schmitz, Axel Guinot, Martin Kilbinger, Sacha Guerrini
-
-"""
+"""PSF stamp evaluation, Lanczos resampling, and adaptive/fourth moments."""
 
 import functools
 import glob
