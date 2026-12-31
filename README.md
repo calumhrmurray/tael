@@ -21,9 +21,11 @@ pip install .
 pip install ".[hsm,gaia]"
 ```
 
-## Quick start
+## Full-CCD forward model example
 
-See [`examples/simulated_psf.py`](examples/simulated_psf.py) for a self-contained simulated-PSF rendering and chromatic-shift example:
+Run [`examples/simulated_psf.py`](examples/simulated_psf.py) to generate a full-CCD (`2048 × 4612` px) component-separation map showing how `tael` decomposes the PSF into its base mean stamp `P0`, Stage-1 smooth optics polynomial, Stage-2 anisotropic Gaussian process atmosphere, brighter-fatter flux term, and physical chromatic shift (seeing + optics + DCR):
+
+![tael full-CCD component separation](assets/tael_components.png)
 
 ```python
 import tael
