@@ -12,7 +12,6 @@ requires-python = ">=3.10"
 authors = [
     { name = "Cail Daley" },
     { name = "Calum Murray", email = "calumhrmurray@gmail.com" },
-    { name = "ShapePipe / CosmoStat contributors" },
 ]
 keywords = ["astronomy", "astrophysics", "weak-lensing", "psf", "jax", "gaussian-process"]
 classifiers = [

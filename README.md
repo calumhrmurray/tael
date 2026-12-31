@@ -2,7 +2,7 @@
 
 Multi-CCD chromatic pixel-PSF modelling and evaluation for astronomical exposures.
 
-Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`modules/jax_psf_package/`, `modules/psfex_reg_package/`, and the evaluation core of `modules/psfex_interp_package/`) with full git history preserved. Almost all of the PSF model, Gaussian process residual field, brighter-fatter term, and chromatic evaluation were written by **Cail Daley**, building on earlier ShapePipe / CosmoStat PSF infrastructure by **Martin Kilbinger**, **Morgan Schmitz**, **Axel Guinot**, **Sacha Guerrini**, **Samuel Farrens**, and **Calum Murray**.
+Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`modules/jax_psf_package/`, `modules/psfex_reg_package/`, and the evaluation core of `modules/psfex_interp_package/`) with full git history preserved. Written by **Cail Daley**, with contributions from **Calum Murray**.
 
 ## What it does
 
@@ -34,6 +34,8 @@ cfg = tael.default_nonaffine_config()
 result = tael.fit_rung2_nonaffine_exposure(exposure_data, cfg)
 ```
 
-## License and attribution
+## Acknowledgments
 
-MIT License — see [`LICENSE`](LICENSE) and [`CITATION.cff`](CITATION.cff). Originally developed as part of ShapePipe (CosmoStat).
+We couldn't have written `tael` without the scientists and developers whose packages we build on, benchmark against, and take inspiration from — in particular PSFEx, Piff, MCCD, ShapePipe, JAX, NumPy, SciPy, Numba, Astropy, and GalSim.
+
+License: MIT.

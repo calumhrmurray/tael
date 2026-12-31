@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "tael: Multi-CCD chromatic pixel-PSF modelling and evaluation"
-message: "If you use this software, please cite it and ShapePipe."
+message: "If you use this software, please cite it."
 type: software
 license: MIT
 authors:
@@ -9,21 +9,6 @@ authors:
     affiliation: "CEA Paris-Saclay / CosmoStat"
   - family-names: Murray
     given-names: Calum
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Kilbinger
-    given-names: Martin
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Schmitz
-    given-names: Morgan
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Guinot
-    given-names: Axel
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Guerrini
-    given-names: Sacha
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Farrens
-    given-names: Samuel
     affiliation: "CEA Paris-Saclay / CosmoStat"
 keywords:
   - astronomy
