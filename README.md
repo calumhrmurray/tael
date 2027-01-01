@@ -2,7 +2,7 @@
 
 Written by Calum Murray and Cail Daley.
 
-`tael` models the point spread function (PSF) of an exposure from its stars across all 40 CCDs and evaluates it at each galaxy, accounting for position, brightness, and colour. **It does not measure galaxy shapes.**
+`tael` models the point spread function (PSF) of an exposure from its stars across all CCDs (MegaCam's 40, or the 104 of Subaru's Hyper Suprime-Cam) and evaluates it at each galaxy, accounting for position, brightness, and colour. **It does not measure galaxy shapes.**
 
 1. **Joint multi-CCD pixel basis (`pixel_field.py`)**: fits one shared exposure mean PSF `P0` (at 0.7-pixel oversampling) plus 6 second-order polynomial modes per CCD, coupled across the focal plane by an eighth-order prior and per-CCD steps in JAX.
 2. **Anisotropic Gaussian process residuals (`gp_kernel.py`, `render.py`)**: interpolates per-star `(e1, e2, size)` residuals across the focal plane with a wind-stretched exponential kernel and maps them back to pixels via derivative images.
@@ -20,6 +20,16 @@ import tael
 
 cfg = tael.default_nonaffine_config()
 result = tael.fit_rung2_nonaffine_exposure(exposure_data, cfg)
+```
+
+## Hyper Suprime-Cam
+
+`tael.data.build_camera_exposure` takes star cutouts in each chip's own frame, and one file holds the model of all 104 chips of a visit:
+
+```python
+cfg = tael.hsc_nonaffine_config("g", chromatic_mode="none")
+chips = tael.jax_nonaffine_star_fields(exposure, cfg)
+tael.write_visit_psf("261150.npz", 261150, "g", chips)
 ```
 
 ## Installation

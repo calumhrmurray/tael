@@ -32,6 +32,8 @@ _EXPORTS = {
         "tael.colour_term",
         "galaxy_fallback_spectral_moments",
     ),
+    "get_camera": ("tael.camera", "get_camera"),
+    "hsc_nonaffine_config": ("tael.pipeline", "hsc_nonaffine_config"),
     "jax_nonaffine_star_fields": ("tael.pipeline", "jax_nonaffine_star_fields"),
     "load_exposure_from_files": ("tael.data", "load_exposure_from_files"),
     "load_exposure_from_tar": ("tael.data", "load_exposure_from_tar"),
@@ -40,6 +42,7 @@ _EXPORTS = {
         "tael.colour_term",
         "predict_physical_chromatic_moments",
     ),
+    "read_visit_psf": ("tael.visit_file", "read_visit_psf"),
     "resolve_exposure_chromatic": (
         "tael.chromatic",
         "resolve_exposure_chromatic",
@@ -49,6 +52,7 @@ _EXPORTS = {
         "run_standalone_rung2_exposure",
     ),
     "star_field_stamps": ("tael.evaluate", "star_field_stamps"),
+    "write_visit_psf": ("tael.visit_file", "write_visit_psf"),
 }
 
 __all__ = sorted(_EXPORTS)
