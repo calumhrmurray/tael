@@ -1,13 +1,11 @@
 """DIFFERENTIABLE JAX PSF RENDERING, LIE DERIVATIVES, AND ADAPTIVE MOMENTS.
 
-Provides bucket-padded, GPU/CPU-vectorized JAX primitives shared across the
-standalone non-affine (Rung 2) and PSFEx-based (Rung 1) pixel PSF fitters:
-- Boundary-safe separable Lanczos-a native-pixel resampling (matching PSFEx
-  ``vignet_resample`` at ``a=3`` and high-order ``a=7`` for standalone fits),
+Provides bucket-padded, GPU/CPU-vectorized JAX primitives for pixel-PSF modeling:
+- Boundary-safe separable Lanczos-a native-pixel resampling,
 - Precomputed per-exposure 1D Lanczos matrices ``(kx, ky)`` reused across passes,
 - Zero-padded 2D FFT sub-pixel shifts and exact Lie derivatives
   ``dS/d(dx, dy, g1, g2, ln T)``,
-- Pure-JAX Hirata-Seljak adaptive moments (zero GalSim HSM failures),
+- Pure-JAX Hirata-Seljak adaptive moments,
 - Bucket-padded matrix-free Conjugate Gradient oversampled image solver,
 - Strict QR orthogonalization against the 6 affine/centroid/flux base modes.
 """
@@ -87,17 +85,10 @@ def render_lanczos_batch(
     """Resample ``(N, n_model, n_model)`` model stamps to native ``(N, n_native, n_native)``.
 
     With ``a=3`` and ``n_native = int(n_model * sampling) | 1``, matches
-    :func:`tael.evaluate.native_psf_stamps`
-    to machine precision.
+    :func:`tael.evaluate.native_psf_stamps` to machine precision.
     """
-    n_model = psfs.shape[-1]
-
-    def _one(psf, off):
-        kx = _resample_matrix_1d(n_model, n_native, sampling, off[0], a=a)
-        ky = _resample_matrix_1d(n_model, n_native, sampling, off[1], a=a)
-        return ky @ psf @ kx.T
-
-    return jax.vmap(_one)(psfs, offsets)
+    kx, ky = precompute_lanczos_1d(offsets, psfs.shape[-1], n_native, sampling, a)
+    return jnp.einsum("nij,njk,nlk->nil", ky, psfs, kx)
 
 
 @jax.jit
@@ -179,9 +170,7 @@ def render_stage2_with_mats(
     return jax.vmap(_one)(ccd_idx, psi, delta3, kx, ky)
 
 
-@partial(jax.jit, static_argnums=(1,))
-def fourier_shift_2d(stamps: jnp.ndarray, pad: int = 16, offsets: jnp.ndarray = None) -> jnp.ndarray:
-    """Shift ``(..., H, W)`` stamps by ``offsets`` ``(..., 2)`` = ``(dx, dy)`` via zero-padded FFT."""
+def _padded_rfft2(stamps: jnp.ndarray, pad: int):
     H, W = stamps.shape[-2], stamps.shape[-1]
     Hp, Wp = H + 2 * pad, W + 2 * pad
     padded = jnp.pad(
@@ -191,6 +180,14 @@ def fourier_shift_2d(stamps: jnp.ndarray, pad: int = 16, offsets: jnp.ndarray = 
     F = jnp.fft.rfft2(padded, axes=(-2, -1))
     ky = jnp.fft.fftfreq(Hp)[:, None]
     kx = jnp.fft.rfftfreq(Wp)[None, :]
+    return F, kx, ky, Hp, Wp
+
+
+@partial(jax.jit, static_argnums=(1,))
+def fourier_shift_2d(stamps: jnp.ndarray, pad: int = 16, offsets: jnp.ndarray = None) -> jnp.ndarray:
+    """Shift ``(..., H, W)`` stamps by ``offsets`` ``(..., 2)`` = ``(dx, dy)`` via zero-padded FFT."""
+    H, W = stamps.shape[-2], stamps.shape[-1]
+    F, kx, ky, Hp, Wp = _padded_rfft2(stamps, pad)
     dx = offsets[..., 0][..., None, None]
     dy = offsets[..., 1][..., None, None]
     phase = jnp.exp(-2j * jnp.pi * (kx * dx + ky * dy))
@@ -209,14 +206,7 @@ def stamp_lie_derivatives(
     and flux-preserving dilation ``T -> T * exp(dlnT)``.
     """
     H, W = stamps.shape[-2], stamps.shape[-1]
-    Hp, Wp = H + 2 * pad, W + 2 * pad
-    padded = jnp.pad(
-        stamps,
-        [(0, 0)] * (stamps.ndim - 2) + [(pad, pad), (pad, pad)],
-    )
-    F = jnp.fft.rfft2(padded, axes=(-2, -1))
-    ky = jnp.fft.fftfreq(Hp)[:, None]
-    kx = jnp.fft.rfftfreq(Wp)[None, :]
+    F, kx, ky, Hp, Wp = _padded_rfft2(stamps, pad)
     s_sl = slice(pad, pad + H)
     w_sl = slice(pad, pad + W)
     dS_dx = jnp.fft.irfft2(2j * jnp.pi * kx * F, s=(Hp, Wp), axes=(-2, -1))[..., s_sl, w_sl]
