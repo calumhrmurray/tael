@@ -31,6 +31,7 @@ from astropy.io import fits
 from scipy.linalg import solve_triangular
 
 from tael import psfex_reg as reg
+from tael.camera import MEGACAM, CameraGeometry, get_camera
 
 ARCMIN = 0.187 / 60.0  # arcmin per MegaCam pixel
 STAR_FIT_HDU = "STAR_FIT"
@@ -104,6 +105,7 @@ def make_kernel_meta(
     n_stars: int,
     eps: float = 1.0,
     t_ref: float = np.nan,
+    camera: str = "megacam",
 ) -> dict:
     """Normalize exposure-level kernel metadata for the ``STAR_FIT`` header."""
     p_sh = np.asarray(p_shape, dtype=np.float64)
@@ -120,6 +122,7 @@ def make_kernel_meta(
         "n_stars": int(n_stars),
         "eps": float(eps),
         "t_ref": float(t_ref),
+        "camera": str(camera).strip().lower(),
     }
 
 
@@ -138,7 +141,8 @@ def write_star_fit(
     ]
     hdu = fits.BinTableHDU.from_columns(cols, name=STAR_FIT_HDU)
     hdr = hdu.header
-    hdr["SF_CCD"] = (int(ccd), "MegaCam CCD id")
+    hdr["SF_CCD"] = (int(ccd), "CCD id")
+    hdr["SF_CAM"] = (str(kernel_meta.get("camera", "megacam")).strip().lower(), "Camera geometry")
     hdr["SF_KERN"] = (str(kernel_meta["kernel"]), "Stage-2 GP kernel")
     p_sh = np.asarray(kernel_meta["p_shape"], dtype=np.float64)
     p_sz = np.asarray(kernel_meta["p_size"], dtype=np.float64)
@@ -168,6 +172,7 @@ def read_star_fit_header(header: fits.Header) -> dict:
         "n_stars": int(header.get("SF_NSTAR", 0)),
         "eps": float(header.get("SF_EPS", 1.0)),
         "t_ref": float(header.get("SF_TREF", np.nan)),
+        "camera": str(header.get("SF_CAM", "megacam")).strip().lower(),
     }
 
 
@@ -176,6 +181,9 @@ def kernel_meta_from_hdf5_attrs(attrs: Mapping) -> dict:
     kernel = attrs["sf_kernel"]
     if isinstance(kernel, bytes):
         kernel = kernel.decode("utf-8")
+    camera = attrs.get("sf_camera", "megacam")
+    if isinstance(camera, bytes):
+        camera = camera.decode("utf-8")
     return {
         "kernel": str(kernel),
         "p_shape": np.asarray(attrs["sf_p_shape"], dtype=np.float64),
@@ -184,6 +192,7 @@ def kernel_meta_from_hdf5_attrs(attrs: Mapping) -> dict:
         "n_stars": int(attrs.get("sf_n_stars", 0)),
         "eps": float(attrs.get("sf_eps", 1.0)),
         "t_ref": float(attrs.get("sf_t_ref", np.nan)),
+        "camera": str(camera).strip().lower(),
     }
 
 
@@ -293,6 +302,7 @@ def rebuild_exposure_precision(
     *,
     size_units: str = "relative",
     t_scale: Optional[np.ndarray | float] = None,
+    camera: Optional[CameraGeometry | str] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Rebuild ``(P, u)`` of an exposure's galaxies' fit from ``STAR_FIT`` alone.
 
@@ -342,19 +352,27 @@ def rebuild_exposure_precision(
     if n == 0:
         return np.empty((3, 0, 0), dtype=np.float64), np.empty((3, 0), dtype=np.float64)
 
+    cam_spec = camera if camera is not None else kernel_meta.get("camera", "megacam")
+    cam = get_camera(cam_spec) if isinstance(cam_spec, str) else cam_spec
+
     pos = np.column_stack([stars["X"], stars["Y"]]).astype(np.float64)
-    u_loc, v_loc = reg.ccd_coordinates(pos)
-    top = np.fromiter((reg.is_top_ccd(int(c)) for c in ccd), dtype=bool, count=n)
-    sign = np.where(top, -1.0, 1.0)
-    u_fp = sign * u_loc
-    v_fp = sign * v_loc
-    centers = np.array([reg.ccd_center_fp(int(c)) for c in ccd], dtype=np.float64)
-    fx = centers[:, 0] + u_fp * reg.LX
-    fy = centers[:, 1] + v_fp * reg.LY
-    xy = np.column_stack([fx, fy]) * ARCMIN
+    u_loc, v_loc = cam.ccd_coordinates(pos)
+    u_fp = np.empty(n, dtype=np.float64)
+    v_fp = np.empty(n, dtype=np.float64)
+    fx = np.empty(n, dtype=np.float64)
+    fy = np.empty(n, dtype=np.float64)
+    for c in np.unique(ccd):
+        m = ccd == c
+        uc, vc = cam.local_uv_to_fp_uv(int(c), u_loc[m], v_loc[m])
+        cx, cy = cam.ccd_center_fp(int(c))
+        lx_fp, ly_fp = cam.ccd_half_size_fp(int(c))
+        u_fp[m], v_fp[m] = uc, vc
+        fx[m] = cx + uc * lx_fp
+        fy[m] = cy + vc * ly_fp
+    xy = np.column_stack([fx, fy]) * cam.arcmin_per_pix
     modes = reg.ortho_design(u_fp, v_fp)
 
-    poly = reg.focal_plane_poly(fx, fy) * reg.JOINT_FP_RMS
+    poly = cam.focal_plane_poly(fx, fy) * cam.fp_poly_rms
 
     kernel = str(kernel_meta["kernel"])
     p_shape = np.asarray(kernel_meta["p_shape"], dtype=np.float64)

@@ -1042,6 +1042,8 @@ def fit_rung2_nonaffine_exposure(
     star_meta = star_fit.make_kernel_meta(
         kernel=cfg.kernel, p_shape=s2["hyper"]["p_shape"], p_size=s2["hyper"]["p_size"],
         has_reserve=bool(np.any(exp.reserve)), n_stars=len(tr_idx),
+        t_ref=float(st2["T_ref"] * (cfg.camera.pixel_scale_arcsec**2)),
+        camera=cfg.camera.name,
     )
 
     t_tot = time.time() - t0

@@ -101,6 +101,10 @@ class ChromaticConfig:
     phys: MegacamChromaticTensor = field(default_factory=lambda: MEGACAM_CALIBRATED)
     ref_b_ln: float = 0.0
     ref_v_dcr_45: float = V_DCR_REF_ARCSEC2
+    fallback_b_ln: float = REF_BLN_MEAN_PSF_STAR
+    fallback_v_dcr_45: float = REF_VDCR_MEAN_PSF_STAR
+    camera: str = "megacam"
+    band: str = "r"
 
 
 def maunakea_refraction_arcsec(
@@ -220,6 +224,7 @@ def resolve_exposure_chromatic(
     lanczos_a: int = 3,
     g_psf_by_ccd: Optional[np.ndarray] = None,
     T_psf_arcsec2: Optional[float] = None,
+    pixel_scale_arcsec: float = 0.187,
 ) -> dict:
     """Which stars have a colour (``valid``), the shift ``(N, 3) = (dg1, dg2, dlnT)`` of the
     PSF with it (zero for the others), the observing geometry, the exposure-mean
@@ -251,7 +256,7 @@ def resolve_exposure_chromatic(
             int(lanczos_a),
         )
         _, _, T_px = jax_adaptive_moments(mean_nat)
-        T_psf = max(float(T_px[0]) * (0.187**2), 0.03)
+        T_psf = max(float(T_px[0]) * (float(pixel_scale_arcsec) ** 2), 0.03)
     else:
         T_psf = max(float(T_psf_arcsec2), 0.03)
     at = dict(

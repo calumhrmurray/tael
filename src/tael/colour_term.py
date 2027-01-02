@@ -22,6 +22,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from tael import psfex_reg as R
+from tael.camera import MEGACAM, CameraGeometry, get_camera
 
 def _stars_near_h5(path, ra, dec, columns):
     """Read stars near (ra, dec) from a HEALPix-indexed HDF5 Gaia table."""
@@ -163,6 +164,7 @@ LAM_REF_HSC_G_NM: float = 480.0
 HSC_G_P_SEE: float = 0.500
 HSC_G_DT_OPT_ARCSEC2: float = -0.0181
 HSC_G_BLN_REF: float = -0.02445
+HSC_G_VDCR_REF_ARCSEC2: float = 285.0e-4
 HSC_G_OFFSET: float = -0.00201
 MW_DUST_DBLN_HSC_G_PER_EBV: float = -0.0253
 
@@ -177,6 +179,7 @@ LAM_REF_HSC_Z_NM: float = 890.0
 HSC_Z_P_SEE: float = 0.249
 HSC_Z_DT_OPT_ARCSEC2: float = 0.1119
 HSC_Z_BLN_REF: float = -0.00160
+HSC_Z_VDCR_REF_ARCSEC2: float = 1.84e-4
 HSC_Z_OFFSET: float = 0.00085
 MW_DUST_DBLN_HSC_Z_PER_EBV: float = -0.00137
 
@@ -534,14 +537,20 @@ def load_exposure_gaia_colours(
     return out
 
 
-def focal_plane_arcmin(ccd: int, pos_ccd: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def focal_plane_arcmin(
+    ccd: int,
+    pos_ccd: np.ndarray,
+    camera: CameraGeometry | str = MEGACAM,
+) -> tuple[np.ndarray, np.ndarray]:
     """Map CCD pixel positions ``(N, 2)`` to sky-aligned focal-plane ``(xa, ya)`` [arcmin]."""
-    u_loc, v_loc = R.ccd_coordinates(np.asarray(pos_ccd, dtype=np.float64))
-    sign = -1.0 if R.is_top_ccd(int(ccd)) else 1.0
-    cx, cy = R.ccd_center_fp(int(ccd))
-    fx = cx + (sign * u_loc) * R.LX
-    fy = cy + (sign * v_loc) * R.LY
-    return fx * ARCMIN_PER_PIX, fy * ARCMIN_PER_PIX
+    cam = get_camera(camera) if isinstance(camera, str) else camera
+    u_loc, v_loc = cam.ccd_coordinates(np.asarray(pos_ccd, dtype=np.float64))
+    u_fp, v_fp = cam.local_uv_to_fp_uv(int(ccd), u_loc, v_loc)
+    cx, cy = cam.ccd_center_fp(int(ccd))
+    lx_fp, ly_fp = cam.ccd_half_size_fp(int(ccd))
+    fx = cx + u_fp * lx_fp
+    fy = cy + v_fp * ly_fp
+    return fx * cam.arcmin_per_pix, fy * cam.arcmin_per_pix
 
 
 def parse_sexagesimal(val: str | float, is_hours: bool = False) -> float:
@@ -698,6 +707,21 @@ def predict_physical_chromatic_moments(
     return np.column_stack([dg1, dg2, dlnT])
 
 
+def chromatic_tensor_from_header(hdr) -> MegacamChromaticTensor:
+    """Resolve the chromatic parameter tensor for a ``.psf`` FITS header."""
+    cam = str(hdr.get("JPSF_CAM", "megacam")).strip().lower()
+    if cam == "hsc":
+        band = str(hdr.get("JPSF_BND", "g")).strip().lower()
+        return hsc_chromatic_tensor(
+            band,
+            dcr_size_scale=float(hdr.get("JPSF_DCS", HSC_ADC_RESIDUAL_DCR_FRACTION)),
+            dcr_ellip_scale=float(hdr.get("JPSF_DCE", HSC_ADC_RESIDUAL_DCR_FRACTION)),
+            m1_opt_arcsec2=float(hdr.get("JPSF_M1O", 0.0)),
+            m2_opt_arcsec2=float(hdr.get("JPSF_M2O", 0.0)),
+        )
+    return MEGACAM_CALIBRATED
+
+
 def evaluate_chromatic_3_from_header(
     hdr,
     b_ln: np.ndarray,
@@ -706,12 +730,14 @@ def evaluate_chromatic_3_from_header(
     xa_arcmin: np.ndarray,
     ya_arcmin: np.ndarray,
     *,
-    params: MegacamChromaticTensor = MEGACAM_CALIBRATED,
+    params: Optional[MegacamChromaticTensor] = None,
 ) -> np.ndarray:
     """Evaluate per-object ``(dg1, dg2, dlnT)`` shifts from ``.psf`` ``JPSF_*`` header cards.
 
     Returns an all-zero ``(N, 3)`` array when ``JPSF_CM`` is missing or ``'none'``,
-    and zeroes any row with ``chrom_valid == False`` or non-finite inputs.
+    and zeroes any row with ``chrom_valid == False`` or non-finite inputs. When
+    ``params`` is ``None``, selects the camera and band tensor from ``JPSF_CAM``
+    and ``JPSF_BND`` (defaulting to ``MEGACAM_CALIBRATED``).
     """
     b = np.asarray(b_ln, dtype=np.float64)
     v = np.asarray(v_dcr_45, dtype=np.float64)
@@ -729,6 +755,8 @@ def evaluate_chromatic_3_from_header(
             f"Chromatic PSF header sets JPSF_CM={mode!r} without required "
             "reference cards JPSF_RBL and JPSF_RVD"
         )
+    if params is None:
+        params = chromatic_tensor_from_header(hdr)
     ref_b = float(hdr["JPSF_RBL"])
     ref_v = float(hdr["JPSF_RVD"])
     tan2_z = float(hdr.get("JPSF_TZ2", 0.0))
