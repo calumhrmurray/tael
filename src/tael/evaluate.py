@@ -244,12 +244,15 @@ def without_star_sky(vignets, pos, dotpsf_path):
     with fits.open(dotpsf_path) as hdu_list:
         if STAR_SKY_HDU not in hdu_list:
             return vignets
-        x, y, level = hdu_list[STAR_SKY_HDU].data.astype(np.float64).T
+        data = hdu_list[STAR_SKY_HDU].data
+        if data is None or len(data) == 0:
+            return vignets
+        x, y, level = data.astype(np.float64).T
     if len(pos) == 0 or len(level) == 0:
         return vignets
     dist, near = cKDTree(np.column_stack((x, y))).query(np.asarray(pos, dtype=np.float64))
     sky = np.where(dist < 0.01, level[near], np.median(level))
-    return np.where(vignets == -1e30, vignets, vignets - sky[:, None, None]).astype(vignets.dtype)
+    return np.where(vignets <= -1e29, vignets, vignets - sky[:, None, None]).astype(vignets.dtype)
 
 
 def sextractor_vignet_offsets(pos, barycentre):
@@ -359,7 +362,13 @@ def _cached_mgrid_1based(ny, nx):
 def compute_psf_shapes_batch(
     stamps, wcs_list=None, *, badpix=None, return_details=False
 ):
-    """HSM adaptive + vectorized fourth moments for a batch of PSF stamps."""
+    """HSM adaptive + vectorized fourth moments for a batch of PSF stamps.
+
+    When ``return_details=True``, returns ``(shapes, cx_off, cy_off, statuses)``
+    where ``cx_off`` and ``cy_off`` are centroid offsets from the stamp center
+    (in world coordinates [arcsec] when ``wcs_list`` is given, or in pixels
+    when ``wcs_list`` is ``None``).
+    """
     if import_fail:
         raise ImportError("Galsim is required to get shapes information")
     stamps = np.asarray(stamps, dtype=float)
@@ -417,8 +426,12 @@ def compute_psf_shapes_batch(
         if m.error_message:
             out[i, 3] = 1.0
         else:
-            cx_off[i] = m.moments_centroid.x - x0
-            cy_off[i] = m.moments_centroid.y - y0
+            if wcs_list is not None:
+                cx_off[i] = m.moments_centroid.x
+                cy_off[i] = m.moments_centroid.y
+            else:
+                cx_off[i] = m.moments_centroid.x - x0
+                cy_off[i] = m.moments_centroid.y - y0
             valid_idx.append(i)
 
     if not valid_idx:
@@ -646,7 +659,7 @@ def _hsm_columns(shapes, obj):
 
     @sc [label:schema] hsm-column-grammar
     The only place the ``_HSM_ROW`` slot order meets the column grammar:
-    sigma is stored as ``T`` (``cs_util.size.sigma_to_T``), ``FLAG`` as int,
+    sigma is stored as ``T = 2 * sigma**2``, ``FLAG`` as int,
     the fourth moments under ``M4_1``/``M4_2``/``RHO4``. Every writer in this
     module (single-epoch, validation, multi-epoch) goes through here.
 
@@ -665,14 +678,12 @@ def _hsm_columns(shapes, obj):
         Column name -> values.
 
     """
-    from cs_util import size as cs_size
-
     shapes = np.asarray(shapes)
     col = {name: shapes[..., i] for i, name in enumerate(_HSM_ROW)}
     out = {
         f"HSM_G1_{obj}": col["G1"],
         f"HSM_G2_{obj}": col["G2"],
-        f"HSM_T_{obj}": cs_size.sigma_to_T(col["SIGMA"]),
+        f"HSM_T_{obj}": 2.0 * col["SIGMA"] ** 2,
         f"HSM_FLAG_{obj}": col["FLAG"].astype(int),
         f"HSM_M4_1_{obj}": col["M4_1"],
         f"HSM_M4_2_{obj}": col["M4_2"],
@@ -885,23 +896,20 @@ def evaluate_psfex(
         # Constant PSF model: PSF_basis may be 2D (ny, nx) or 3D (1, ny, nx).
         base = PSF_basis if PSF_basis.ndim == 2 else PSF_basis[0]
         PSFs = np.repeat(base[None, :, :], len(pos), axis=0)
-        return native_psf_stamps(
-            PSFs, sampling, offsets, lanczos_a=lanczos_a
+    else:
+        context = np.column_stack(
+            [
+                (pos[:, idx] - hdr[f"POLZERO{idx + 1}"]) / hdr[f"POLSCAL{idx + 1}"]
+                for idx in range(2)
+            ]
         )
+        expo = psfex_monomials(
+            [hdr.get(f"POLGRP{idx + 1}", 1) for idx in range(2)], degs
+        )
+        coeffs = np.prod(context[:, None, :] ** expo[None], axis=2)
 
-    context = np.column_stack(
-        [
-            (pos[:, idx] - hdr[f"POLZERO{idx + 1}"]) / hdr[f"POLSCAL{idx + 1}"]
-            for idx in range(2)
-        ]
-    )
-    expo = psfex_monomials(
-        [hdr.get(f"POLGRP{idx + 1}", 1) for idx in range(2)], degs
-    )
-    coeffs = np.prod(context[:, None, :] ** expo[None], axis=2)
-
-    # compute interpolated PSF
-    PSFs = np.sum(coeffs[:, :, None, None] * PSF_basis[None], axis=1)
+        # compute interpolated PSF
+        PSFs = np.sum(coeffs[:, :, None, None] * PSF_basis[None], axis=1)
     if sf_grids is not None:
         PSFs = PSFs + _eval_star_field(
             sf_grids, sf_stamps, hdr, dotpsfpath, pos, star_field_slot

@@ -167,7 +167,7 @@ def _vignet_valid_mask(
 
 def read_star_fits(source: str | Path | bytes, flag: int = CERTAIN) -> Optional[dict]:
     """Read one CCD's star FITS_LDAC catalogue from a path or raw bytes: the stars whose ``GAIA_BINARY`` is ``flag``."""
-    from tael.chromatic import exposure_geometry_from_header
+    from tael.colour_term import exposure_geometry_from_header
 
     opener = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
     with fits.open(opener) as hdul:
