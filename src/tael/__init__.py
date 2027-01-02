@@ -8,6 +8,7 @@ imported without initialising JAX.
 import importlib
 
 _EXPORTS = {
+    "BandChromaticSpec": ("tael.colour_term", "BandChromaticSpec"),
     "ChromaticConfig": ("tael.chromatic", "ChromaticConfig"),
     "ExposureData": ("tael.data", "ExposureData"),
     "Rung2NonAffineConfig": ("tael.pixel_field", "Rung2NonAffineConfig"),
@@ -19,6 +20,7 @@ _EXPORTS = {
     ),
     "evaluate_galaxy_psf": ("tael.evaluate", "evaluate_galaxy_psf"),
     "evaluate_psfex": ("tael.evaluate", "evaluate_psfex"),
+    "evaluate_visit_psf": ("tael.visit_file", "evaluate_visit_psf"),
     "fit_rung2_nonaffine_exposure": (
         "tael.pixel_field",
         "fit_rung2_nonaffine_exposure",
@@ -32,17 +34,20 @@ _EXPORTS = {
         "tael.colour_term",
         "galaxy_fallback_spectral_moments",
     ),
+    "get_band_chromatic": ("tael.colour_term", "get_band_chromatic"),
     "get_camera": ("tael.camera", "get_camera"),
     "hsc_nonaffine_config": ("tael.pipeline", "hsc_nonaffine_config"),
     "jax_nonaffine_star_fields": ("tael.pipeline", "jax_nonaffine_star_fields"),
     "load_exposure_from_files": ("tael.data", "load_exposure_from_files"),
     "load_exposure_from_tar": ("tael.data", "load_exposure_from_tar"),
+    "load_visit_stars_npz": ("tael.visit_stream", "load_visit_stars_npz"),
     "native_psf_stamps": ("tael.evaluate", "native_psf_stamps"),
     "predict_physical_chromatic_moments": (
         "tael.colour_term",
         "predict_physical_chromatic_moments",
     ),
     "read_visit_psf": ("tael.visit_file", "read_visit_psf"),
+    "read_visit_psf_info": ("tael.visit_file", "read_visit_psf_info"),
     "resolve_exposure_chromatic": (
         "tael.chromatic",
         "resolve_exposure_chromatic",
@@ -52,6 +57,7 @@ _EXPORTS = {
         "run_standalone_rung2_exposure",
     ),
     "star_field_stamps": ("tael.evaluate", "star_field_stamps"),
+    "stream_visit_psf": ("tael.visit_stream", "stream_visit_psf"),
     "write_visit_psf": ("tael.visit_file", "write_visit_psf"),
 }
 

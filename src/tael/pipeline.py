@@ -32,13 +32,9 @@ from tael.chromatic import (
     resolve_exposure_chromatic,
 )
 from tael.colour_term import (
-    GAIA_STAR_COLOUR_TABLE,
     HSC_ADC_RESIDUAL_DCR_FRACTION,
-    HSC_G_BLN_REF,
-    HSC_G_VDCR_REF_ARCSEC2,
-    HSC_Z_BLN_REF,
-    HSC_Z_VDCR_REF_ARCSEC2,
     gaia_star_spectral_moments,
+    get_band_chromatic,
     hsc_chromatic_tensor,
     load_exposure_gaia_colours,
 )
@@ -94,7 +90,20 @@ PRIORS = {"rung2_nonaffine": "none", "stack5": "phys_prior"}
 
 def default_nonaffine_config(chromatic_mode: str = "none") -> Rung2NonAffineConfig:
     """The configuration of ``rung2_nonaffine`` and ``stack5``."""
-    return Rung2NonAffineConfig(chromatic=ChromaticConfig(mode=chromatic_mode))
+    spec = get_band_chromatic("megacam", "r")
+    return Rung2NonAffineConfig(
+        camera=MEGACAM,
+        chromatic=ChromaticConfig(
+            mode=chromatic_mode,
+            phys=spec.tensor,
+            ref_b_ln=spec.ref_b_ln,
+            ref_v_dcr_45=spec.ref_v_dcr_45,
+            fallback_b_ln=spec.fallback_b_ln,
+            fallback_v_dcr_45=spec.fallback_v_dcr_45,
+            camera=spec.camera,
+            band=spec.band,
+        ),
+    )
 
 
 def hsc_nonaffine_config(
@@ -117,15 +126,9 @@ def hsc_nonaffine_config(
     nearly saturated star among the training stars pulls it on all 104 chips.
     Set ``bf_2d_stage1`` where every training star is a vetted single star.
     """
-    b = str(band).strip().lower()
-    if b == "g":
-        ref_b, ref_v = HSC_G_BLN_REF, HSC_G_VDCR_REF_ARCSEC2
-    elif b == "z":
-        ref_b, ref_v = HSC_Z_BLN_REF, HSC_Z_VDCR_REF_ARCSEC2
-    else:
-        raise ValueError(f"Unsupported HSC band {band!r}; expected 'g' or 'z'")
+    spec = get_band_chromatic("hsc", band)
     phys = hsc_chromatic_tensor(
-        b,
+        spec.band,
         dcr_size_scale=dcr_size_scale,
         dcr_ellip_scale=dcr_ellip_scale,
         m1_opt_arcsec2=m1_opt_arcsec2,
@@ -136,12 +139,12 @@ def hsc_nonaffine_config(
         chromatic=ChromaticConfig(
             mode=chromatic_mode,
             phys=phys,
-            ref_b_ln=ref_b,
-            ref_v_dcr_45=ref_v,
-            fallback_b_ln=ref_b,
-            fallback_v_dcr_45=ref_v,
-            camera="hsc",
-            band=b,
+            ref_b_ln=spec.ref_b_ln,
+            ref_v_dcr_45=spec.ref_v_dcr_45,
+            fallback_b_ln=spec.fallback_b_ln,
+            fallback_v_dcr_45=spec.fallback_v_dcr_45,
+            camera=spec.camera,
+            band=spec.band,
         ),
         use_brighter_fatter=True,
         bf_2d_stage1=False,
@@ -743,10 +746,13 @@ def fit_and_write_nonaffine_exposure(
         star_colour_table = ""
         if cfg.chromatic.mode != "none" and gaia_cat:
             bp_rp = load_exposure_gaia_colours(gaia_cat, exp.ra, exp.dec)
-            b_ln, v_dcr, valid = gaia_star_spectral_moments(bp_rp, mag_r=exp.mag)
+            spec = get_band_chromatic(cfg.chromatic.camera, cfg.chromatic.band)
+            b_ln, v_dcr, valid = gaia_star_spectral_moments(
+                bp_rp, mag_r=exp.mag, camera=spec.camera, band=spec.band
+            )
             if np.any(valid):
                 exp.b_ln, exp.v_dcr_45, exp.chrom_valid = b_ln, v_dcr, valid
-                star_colour_table = GAIA_STAR_COLOUR_TABLE
+                star_colour_table = spec.star_colour_table
 
         with jax.default_device(dev):
             entries = jax_nonaffine_star_fields(exp, cfg, star_colour_table)

@@ -164,7 +164,7 @@ LAM_REF_HSC_G_NM: float = 480.0
 HSC_G_P_SEE: float = 0.500
 HSC_G_DT_OPT_ARCSEC2: float = -0.0181
 HSC_G_BLN_REF: float = -0.02445
-HSC_G_VDCR_REF_ARCSEC2: float = 285.0e-4
+HSC_G_VDCR_REF_ARCSEC2: float = 272.3e-4
 HSC_G_OFFSET: float = -0.00201
 MW_DUST_DBLN_HSC_G_PER_EBV: float = -0.0253
 
@@ -179,7 +179,7 @@ LAM_REF_HSC_Z_NM: float = 890.0
 HSC_Z_P_SEE: float = 0.249
 HSC_Z_DT_OPT_ARCSEC2: float = 0.1119
 HSC_Z_BLN_REF: float = -0.00160
-HSC_Z_VDCR_REF_ARCSEC2: float = 1.84e-4
+HSC_Z_VDCR_REF_ARCSEC2: float = 1.885e-4
 HSC_Z_OFFSET: float = 0.00085
 MW_DUST_DBLN_HSC_Z_PER_EBV: float = -0.00137
 
@@ -264,6 +264,109 @@ def hsc_chromatic_tensor(
 HSC_G_CALIBRATED = hsc_chromatic_tensor("g")
 HSC_Z_CALIBRATED = hsc_chromatic_tensor("z")
 
+# DESI-spectra-calibrated 1D Gaia DR3 (BP - RP) -> b_ln lookup tables for
+# Subaru HSC g (LAM_REF_HSC_G_NM = 480 nm) and HSC z (LAM_REF_HSC_Z_NM = 890 nm).
+HSC_G_GAIA_BPRP_KNOTS = np.array(
+    [
+        0.6584244, 0.7335243, 0.8393669, 0.9461937, 1.0507851,
+        1.1437063, 1.2667742, 1.4327021, 1.5930042, 1.7863750,
+        1.9974623, 2.2072172, 2.3853350, 2.5982056, 2.9299450,
+    ],
+    dtype=np.float64,
+)
+HSC_G_GAIA_BLN = np.array(
+    [
+        -0.0014623, -0.0034154, -0.0068677, -0.0097554, -0.0123931,
+        -0.0146953, -0.0174321, -0.0207016, -0.0243456, -0.0285094,
+        -0.0315616, -0.0340479, -0.0359925, -0.0384101, -0.0425620,
+    ],
+    dtype=np.float64,
+)
+HSC_Z_GAIA_BPRP_KNOTS = np.array(
+    [
+        0.658, 0.734, 0.839, 0.946, 1.051, 1.144, 1.267, 1.433,
+        1.593, 1.786, 1.997, 2.207, 2.385, 2.598, 2.930,
+    ],
+    dtype=np.float64,
+)
+HSC_Z_GAIA_BLN = np.array(
+    [
+        -0.00029, -0.00037, -0.00054, -0.00066, -0.00081, -0.00089, -0.00103, -0.00120,
+        -0.00130, -0.00150, -0.00174, -0.00202, -0.00233, -0.00272, -0.00335,
+    ],
+    dtype=np.float64,
+)
+
+
+@dataclass(frozen=True)
+class BandChromaticSpec:
+    """Camera- and band-specific chromatic reference point and physical tensor."""
+
+    camera: str
+    band: str
+    lam_ref_nm: float
+    ref_b_ln: float
+    ref_v_dcr_45: float
+    fallback_b_ln: float
+    fallback_v_dcr_45: float
+    tensor: MegacamChromaticTensor
+    mw_dust_dbln_per_ebv: float
+    mw_dust_dvdcr_per_ebv: float
+    star_colour_table: str
+
+
+BAND_CHROMATIC_SPECS: dict[tuple[str, str], BandChromaticSpec] = {
+    ("megacam", "r"): BandChromaticSpec(
+        camera="megacam",
+        band="r",
+        lam_ref_nm=LAM_REF_NM,
+        ref_b_ln=0.0,
+        ref_v_dcr_45=V_DCR_REF_ARCSEC2,
+        fallback_b_ln=MEAN_STAR_BLN_644,
+        fallback_v_dcr_45=MEAN_STAR_VDCR,
+        tensor=MEGACAM_CALIBRATED,
+        mw_dust_dbln_per_ebv=MW_DUST_DBLN_PER_EBV,
+        mw_dust_dvdcr_per_ebv=MW_DUST_DVDCR_PER_EBV,
+        star_colour_table=GAIA_STAR_COLOUR_TABLE,
+    ),
+    ("hsc", "g"): BandChromaticSpec(
+        camera="hsc",
+        band="g",
+        lam_ref_nm=LAM_REF_HSC_G_NM,
+        ref_b_ln=HSC_G_BLN_REF,
+        ref_v_dcr_45=HSC_G_VDCR_REF_ARCSEC2,
+        fallback_b_ln=HSC_G_BLN_REF,
+        fallback_v_dcr_45=HSC_G_VDCR_REF_ARCSEC2,
+        tensor=HSC_G_CALIBRATED,
+        mw_dust_dbln_per_ebv=MW_DUST_DBLN_HSC_G_PER_EBV,
+        mw_dust_dvdcr_per_ebv=0.0,
+        star_colour_table="gaia1d_desi_hsc_g",
+    ),
+    ("hsc", "z"): BandChromaticSpec(
+        camera="hsc",
+        band="z",
+        lam_ref_nm=LAM_REF_HSC_Z_NM,
+        ref_b_ln=HSC_Z_BLN_REF,
+        ref_v_dcr_45=HSC_Z_VDCR_REF_ARCSEC2,
+        fallback_b_ln=HSC_Z_BLN_REF,
+        fallback_v_dcr_45=HSC_Z_VDCR_REF_ARCSEC2,
+        tensor=HSC_Z_CALIBRATED,
+        mw_dust_dbln_per_ebv=MW_DUST_DBLN_HSC_Z_PER_EBV,
+        mw_dust_dvdcr_per_ebv=0.0,
+        star_colour_table="gaia1d_desi_hsc_z",
+    ),
+}
+
+
+def get_band_chromatic(camera: str, band: str) -> BandChromaticSpec:
+    """Return the :class:`BandChromaticSpec` for ``(camera, band)``."""
+    key = (str(camera).strip().lower(), str(band).strip().lower())
+    if key not in BAND_CHROMATIC_SPECS:
+        raise ValueError(
+            f"Unsupported (camera, band)={key!r}; expected one of {sorted(BAND_CHROMATIC_SPECS)}"
+        )
+    return BAND_CHROMATIC_SPECS[key]
+
 
 def _unit_xyz(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
     ra = np.radians(np.asarray(ra_deg, dtype=np.float64))
@@ -276,19 +379,37 @@ def gaia_star_spectral_moments(
     bp_rp: np.ndarray,
     mag_r: Optional[np.ndarray] = None,
     *,
+    camera: str = "megacam",
+    band: str = "r",
     faint_mag_cut: float = 19.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Map Gaia DR3 ``BP - RP`` and MegaCam ``r`` magnitude onto ``(b_ln, v_dcr_45, valid)``.
+    """Map Gaia DR3 ``BP - RP`` (and magnitude for MegaCam ``r``) onto ``(b_ln, v_dcr_45, valid)``.
 
-    Uses the DESI-calibrated 2D ``(BP - RP, r)`` table with bilinear interpolation
-    across magnitude so faint-star Gaia ``BP - RP`` Eddington bias is removed, and
-    maps ``V_DCR`` directly from ``b_ln`` along the DESI DR1 stellar locus for both
-    Gaia-matched and unmatched faint stars. Stars without a Gaia
-    ``BP - RP`` match that are fainter than ``faint_mag_cut`` receive the smooth
-    magnitude-dependent mean for unmatched stars.
+    For ``("megacam", "r")``, uses the DESI-calibrated 2D ``(BP - RP, r)`` table with
+    bilinear interpolation across magnitude so faint-star Gaia ``BP - RP`` Eddington
+    bias is removed, maps ``V_DCR`` along the DESI DR1 stellar locus, and fills
+    unmatched faint stars beyond ``faint_mag_cut`` from the unmatched-star locus.
+
+    For ``("hsc", "g")`` and ``("hsc", "z")``, interpolates Gaia ``BP - RP`` onto the
+    DESI-calibrated stellar ``b_ln`` curve on that band's reference wavelength scale
+    (480 nm or 890 nm) and sets ``v_dcr_45`` to the band's Maunakea reference value.
     """
+    spec = get_band_chromatic(camera, band)
     col = np.asarray(bp_rp, dtype=np.float64)
     has_gaia = np.isfinite(col) & (col > -1.0) & (col < 5.0)
+
+    if spec.camera == "hsc":
+        knots, vals = (
+            (HSC_G_GAIA_BPRP_KNOTS, HSC_G_GAIA_BLN)
+            if spec.band == "g"
+            else (HSC_Z_GAIA_BPRP_KNOTS, HSC_Z_GAIA_BLN)
+        )
+        col_b = np.clip(np.where(has_gaia, col, 1.5), knots[0], knots[-1])
+        b_has = np.interp(col_b, knots, vals)
+        b_ln = np.where(has_gaia, b_has, spec.fallback_b_ln)
+        v_dcr = np.full_like(b_ln, spec.ref_v_dcr_45, dtype=np.float64)
+        return b_ln, v_dcr, has_gaia.copy()
+
     col_b = np.clip(np.where(has_gaia, col, 1.5), GAIA_BPRP_KNOTS[0], GAIA_BPRP_KNOTS[-1])
 
     if mag_r is None:
