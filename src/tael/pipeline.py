@@ -276,10 +276,10 @@ def jax_nonaffine_star_fields(
     x_bf_all = flux_linear_bf_coord(exp.mag)
 
     # 3 representative nodes per CCD (120 -> padded 128 on both passes; avoids 8192-node VRAM & 2nd JIT)
-    cov_idx_sample = np.concatenate([
-        np.array([ci * n_grid, ci * n_grid + n_grid // 2, (ci + 1) * n_grid - 1], dtype=np.int32)
-        for ci in range(len(node_ccds))
-    ])
+    cov_idx_sample = (
+        np.arange(len(node_ccds), dtype=np.int32)[:, None] * n_grid
+        + np.array([0, n_grid // 2, n_grid - 1], dtype=np.int32)
+    ).ravel()
 
     grids = {c: np.zeros((N_STAR_FIELD_SLOTS, M_tot, sf.GRID_NY, sf.GRID_NX), dtype=np.float64) for c in node_ccds}
     meta_by_ccd = {}
@@ -359,15 +359,15 @@ def jax_nonaffine_star_fields(
                 )
 
         slots = _evaluated_slots(which, single_pass, cfg.use_brighter_fatter)
-        for ci, c in enumerate(node_ccds):
-            sl = slice(ci * n_grid, (ci + 1) * n_grid)
+        for c in node_ccds:
+            sl = slice(c * n_grid, (c + 1) * n_grid)
             base_c = node_base_theta_all[sl]
             for slot, x_ev in slots:
                 delta_c = pred_nodes_3[sl] - base_c + x_ev * bf3[None, :]
                 grids[c][slot, :3] = delta_c.T.reshape(3, sf.GRID_NY, sf.GRID_NX)
             if which == 0 and pred_cov_nodes is not None:
                 sig_c = np.sqrt(
-                    np.maximum(np.diagonal(pred_cov_nodes[3 * ci : 3 * (ci + 1)], axis1=1, axis2=2), 0.0)
+                    np.maximum(np.diagonal(pred_cov_nodes[3 * c : 3 * (c + 1)], axis1=1, axis2=2), 0.0)
                 )
                 n_c_tr = int(np.sum((exp.ccd == c) & tr_base_s1))
                 n_c_gold = int(np.sum((exp.ccd == c) & tr_base_s1 & exp.single))
@@ -464,40 +464,46 @@ def jax_nonaffine_star_fields(
     return out
 
 
+_JPSF_CARDS = (
+    ("model", "JPSF_MOD", str, "JAX pixel PSF model family"),
+    ("lanczos_a", "JPSF_LA", int, "JAX pixel PSF Lanczos resampling order"),
+    ("n_train_ccd", "JPSF_NTR", int, "CCD training stars used in JAX PSF"),
+    ("n_gold_ccd", "JPSF_NGL", int, "CCD isolated golden stars used in JAX PSF"),
+    ("two_pass_ccd", "JPSF_2P", bool, "Two-pass golden-seeded selection used on CCD"),
+    ("c_noise_g", "JPSF_CNG", lambda v: round(v, 4), "JAX pixel PSF EB shape noise scale"),
+    ("floor_g", "JPSF_FLG", lambda v: round(v, 6), "JAX pixel PSF EB shape scatter floor"),
+    ("bf_t", "JPSF_BFT", lambda v: round(v, 6), "JAX pixel PSF BF d(ln T)/dmag"),
+    ("bf_g1", "JPSF_BG1", lambda v: round(v, 6), "JAX pixel PSF BF d(g1)/dmag"),
+    ("sig_g1", "JPSF_SG1", lambda v: round(v, 6), "JAX pixel PSF median posterior sigma(g1)"),
+    ("sig_t", "JPSF_ST", lambda v: round(v, 6), "JAX pixel PSF median posterior sigma(ln T)"),
+)
+
+_JPSF_CHROM_CARDS = (
+    ("chrom_mode", "JPSF_CM", str, "JAX pixel PSF chromatic mode"),
+    ("n_chrom_valid", "JPSF_NCV", int, "Training stars with valid colour"),
+    ("star_colour_table", "JPSF_SCT", str, "Star colour table used for chromatic PSF"),
+    ("tan2_z", "JPSF_TZ2", lambda v: round(v, 6), "Exposure tan^2(zenith) for DCR"),
+    ("dcr_u1", "JPSF_DU1", lambda v: round(v, 6), "Exposure DCR unit vector u1 = -cos(2q)"),
+    ("dcr_u2", "JPSF_DU2", lambda v: round(v, 6), "Exposure DCR unit vector u2 = -sin(2q)"),
+    ("T_psf", "JPSF_TPS", lambda v: round(v, 6), "Exposure median HSM T_psf [arcsec^2]"),
+    ("ref_b_ln", "JPSF_RBL", lambda v: round(v, 6), "Reference b_ln (644.20 nm scale) of stored PSF"),
+    ("ref_v_dcr", "JPSF_RVD", lambda v: round(v, 7), "Reference V_DCR [arcsec^2] of stored PSF"),
+    ("g1_ccd", "JPSF_G1", lambda v: round(float(v), 6), "CCD mean PSF g1 for seeing dilution"),
+    ("g2_ccd", "JPSF_G2", lambda v: round(float(v), 6), "CCD mean PSF g2 for seeing dilution"),
+)
+
+
 def _write_jpsf_headers(hdr, m: dict) -> None:
     if not m:
         return
-    if "model" in m:
-        hdr["JPSF_MOD"] = (str(m["model"]), "JAX pixel PSF model family")
-    if "lanczos_a" in m:
-        hdr["JPSF_LA"] = (int(m["lanczos_a"]), "JAX pixel PSF Lanczos resampling order")
-    if "n_train_ccd" in m:
-        hdr["JPSF_NTR"] = (int(m["n_train_ccd"]), "CCD training stars used in JAX PSF")
-    if "n_gold_ccd" in m:
-        hdr["JPSF_NGL"] = (int(m["n_gold_ccd"]), "CCD isolated golden stars used in JAX PSF")
-    if "two_pass_ccd" in m:
-        hdr["JPSF_2P"] = (bool(m["two_pass_ccd"]), "Two-pass golden-seeded selection used on CCD")
-    hdr["JPSF_CNG"] = (round(m["c_noise_g"], 4), "JAX pixel PSF EB shape noise scale")
-    hdr["JPSF_FLG"] = (round(m["floor_g"], 6), "JAX pixel PSF EB shape scatter floor")
-    hdr["JPSF_BFT"] = (round(m["bf_t"], 6), "JAX pixel PSF BF d(ln T)/dmag")
-    hdr["JPSF_BG1"] = (round(m["bf_g1"], 6), "JAX pixel PSF BF d(g1)/dmag")
-    hdr["JPSF_SG1"] = (round(m["sig_g1"], 6), "JAX pixel PSF median posterior sigma(g1)")
-    hdr["JPSF_ST"] = (round(m["sig_t"], 6), "JAX pixel PSF median posterior sigma(ln T)")
     if "chrom_mode" in m:
-        hdr["JPSF_CM"] = (m["chrom_mode"], "JAX pixel PSF chromatic mode")
-        if "n_chrom_valid" in m:
-            hdr["JPSF_NCV"] = (int(m["n_chrom_valid"]), "Training stars with valid colour")
-        if "star_colour_table" in m:
-            hdr["JPSF_SCT"] = (str(m["star_colour_table"]), "Star colour table used for chromatic PSF")
-        hdr["JPSF_TZ2"] = (round(m["tan2_z"], 6), "Exposure tan^2(zenith) for DCR")
-        hdr["JPSF_DU1"] = (round(m["dcr_u1"], 6), "Exposure DCR unit vector u1 = -cos(2q)")
-        hdr["JPSF_DU2"] = (round(m["dcr_u2"], 6), "Exposure DCR unit vector u2 = -sin(2q)")
-        hdr["JPSF_TPS"] = (round(m["T_psf"], 6), "Exposure median HSM T_psf [arcsec^2]")
-        hdr["JPSF_RBL"] = (round(m.get("ref_b_ln", 0.0), 6), "Reference b_ln (644.20 nm scale) of stored PSF")
-        hdr["JPSF_RVD"] = (round(m.get("ref_v_dcr", V_DCR_REF_ARCSEC2), 7), "Reference V_DCR [arcsec^2] of stored PSF")
-        if "g1_ccd" in m and "g2_ccd" in m:
-            hdr["JPSF_G1"] = (round(float(m["g1_ccd"]), 6), "CCD mean PSF g1 for seeing dilution")
-            hdr["JPSF_G2"] = (round(float(m["g2_ccd"]), 6), "CCD mean PSF g2 for seeing dilution")
+        m = {"ref_b_ln": 0.0, "ref_v_dcr": V_DCR_REF_ARCSEC2, **m}
+        cards = _JPSF_CARDS + _JPSF_CHROM_CARDS
+    else:
+        cards = _JPSF_CARDS
+    for key, card, fmt, comment in cards:
+        if key in m:
+            hdr[card] = (fmt(m[key]), comment)
 
 
 def write_jax_star_field(hdul, entry: dict) -> None:

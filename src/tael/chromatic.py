@@ -162,25 +162,16 @@ def spectral_moments_from_sed(
 @functools.cache
 def _powerlaw_lut():
     betas = np.linspace(-6.0, 12.0, 361)
-    lam_g = MEGACAM_R_LAM_NM
-    tr_g = MEGACAM_R_TRANS
-    r45 = maunakea_refraction_arcsec(lam_g, zenith_deg=45.0)
-    r_ref = float(maunakea_refraction_arcsec(LAM_REF_NM, zenith_deg=45.0))
-    dr = r45 - r_ref
-    ln_ratio = np.log(lam_g / LAM_REF_NM)
-
-    lam_eff = np.empty_like(betas)
-    b_ln = np.empty_like(betas)
-    dcr_m = np.empty_like(betas)
-    v_dcr = np.empty_like(betas)
-    for i, beta in enumerate(betas):
-        rate = (lam_g / 640.0) ** beta * lam_g * tr_g
-        w = rate / float(np.trapezoid(rate, lam_g))
-        lam_eff[i] = float(np.trapezoid(w * lam_g, lam_g))
-        b_ln[i] = float(-np.trapezoid(w * ln_ratio, lam_g))
-        dm = float(np.trapezoid(w * dr, lam_g))
-        dcr_m[i] = dm
-        v_dcr[i] = float(np.trapezoid(w * (dr - dm) ** 2, lam_g))
+    lam = MEGACAM_R_LAM_NM
+    dr = maunakea_refraction_arcsec(lam, zenith_deg=45.0) - float(
+        maunakea_refraction_arcsec(LAM_REF_NM, zenith_deg=45.0)
+    )
+    rate = (lam[None, :] / 640.0) ** betas[:, None] * (lam * MEGACAM_R_TRANS)[None, :]
+    w = rate / np.trapezoid(rate, lam, axis=1)[:, None]
+    lam_eff = np.trapezoid(w * lam[None, :], lam, axis=1)
+    b_ln = -np.trapezoid(w * np.log(lam / LAM_REF_NM)[None, :], lam, axis=1)
+    dcr_m = np.trapezoid(w * dr[None, :], lam, axis=1)
+    v_dcr = np.trapezoid(w * (dr[None, :] - dcr_m[:, None]) ** 2, lam, axis=1)
     return betas, lam_eff, b_ln, dcr_m, v_dcr
 
 

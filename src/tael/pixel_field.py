@@ -248,17 +248,15 @@ def _solve_joint_40ccd_pcg(
         xh_sh = 0.5 * same_par * (xh - par_col * jnp.swapaxes(xh, -2, -1))
         return xh_sh, xh - xh_sh
 
-    def _precond(r):
-        rh = _q_fwd(r.reshape(N_CCDS_FULL * 6, n_v, n_v))
-        rh_sh, rh_sz = _split_dft(rh)
-        e_sh = (V_sh.T @ rh_sh.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v) * inv_prec_sh
-        z_sh = (V_sh @ e_sh.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        e_sz = (V_sz.T @ rh_sz.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v) * inv_prec_sz
-        z_sz = (V_sz @ e_sz.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        return _q_inv(z_sh + z_sz).reshape(N_CCDS_FULL, 6, n_v, n_v)
+    def _spectral_filter(x, V, weight):
+        proj = (V.T @ x.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v) * weight
+        return (V @ proj.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v)
 
-    def _apply_spectral(x_flat, V, lam, scale):
-        return V @ ((scale * lam)[:, None] * (V.T @ x_flat))
+    def _precond(r):
+        rh_sh, rh_sz = _split_dft(_q_fwd(r.reshape(N_CCDS_FULL * 6, n_v, n_v)))
+        return _q_inv(
+            _spectral_filter(rh_sh, V_sh, inv_prec_sh) + _spectral_filter(rh_sz, V_sz, inv_prec_sz)
+        ).reshape(N_CCDS_FULL, 6, n_v, n_v)
 
     def _ccd_data_hv(u_ccd, psi_k, kx_k, kx_kT, ky_k, ky_kT, w_eff_k):
         dL_ccd = u_ccd * W_env[None, :, :]
@@ -269,10 +267,9 @@ def _solve_joint_40ccd_pcg(
 
     def _matvec(u):
         hv_data = jax.vmap(_ccd_data_hv)(u, psi_c, kx_c, kx_cT, ky_c, ky_cT, w_eff_c)
-        uh = _q_fwd(u.reshape(N_CCDS_FULL * 6, n_v, n_v)) * one_p_W[None, :, :]
-        uh_sh, uh_sz = _split_dft(uh)
-        p_sh = _apply_spectral(uh_sh.reshape(N_CCDS_FULL * 6, -1), V_sh, lam_sh_sp, s_shape).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        p_sz = _apply_spectral(uh_sz.reshape(N_CCDS_FULL * 6, -1), V_sz, lam_sz_sp, s_size).reshape(N_CCDS_FULL * 6, n_v, n_v)
+        uh_sh, uh_sz = _split_dft(_q_fwd(u.reshape(N_CCDS_FULL * 6, n_v, n_v)) * one_p_W[None, :, :])
+        p_sh = _spectral_filter(uh_sh, V_sh, (s_shape * lam_sh_sp)[:, None, None])
+        p_sz = _spectral_filter(uh_sz, V_sz, (s_size * lam_sz_sp)[:, None, None])
         return hv_data + _q_inv(p_sh + p_sz).reshape(N_CCDS_FULL, 6, n_v, n_v)
 
     r0 = b - _matvec(u_init)
@@ -682,9 +679,11 @@ def fit_rung2_stage1(
         W_env, s_sh, s_sz, W_base_real, Q_dft, par, n_v, u_zero, cfg.n_pcg_pass1,
     )
 
-    L_p0 = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(P0[None])
-    L_glob_1 = _normalize_ccd_basis(L_p0.at[:, :, v_start:v_end, v_start:v_end].add(dL_1), kx_zero, ky_zero)
+    def _embed_dL(p0, dL):
+        L = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(p0[None])
+        return _normalize_ccd_basis(L.at[:, :, v_start:v_end, v_start:v_end].add(dL), kx_zero, ky_zero)
 
+    L_glob_1 = _embed_dL(P0, dL_1)
     s0_1 = render_ccd_basis_with_mats(L_glob_1, ccd_j, psi_j, kx_all, ky_all)
     f_hat, var, chi2_1 = flux_and_smooth_var_jax(vig_j, msk_j, s0_1, sky_var_j, inv_gain_j)
 
@@ -708,7 +707,6 @@ def fit_rung2_stage1(
     p0_sum = float(jnp.sum(render_single_stamp_with_mats(P0, kx_zero, ky_zero)))
     P0 = P0 / max(p0_sum, 1e-12)
     u_1_warm = u_1.at[:, 0].add(-u1_mean0[None])
-    L_p0 = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(P0[None])
     s0_p0_np = np.asarray(render_single_stamp_with_mats(P0, kx_all, ky_all))[:N]
 
     res_c2, w_eff_c2, f_c2, psi_c2, _ = _pack_ccd_tensors(
@@ -720,7 +718,7 @@ def fit_rung2_stage1(
         W_env, s_sh, s_sz, W_base_real, Q_dft, par, n_v, u_1_warm, cfg.n_pcg_pass2,
     )
 
-    L_glob_40 = _normalize_ccd_basis(L_p0.at[:, :, v_start:v_end, v_start:v_end].add(dL_2), kx_zero, ky_zero)
+    L_glob_40 = _embed_dL(P0, dL_2)
     s0_s1 = render_ccd_basis_with_mats(L_glob_40, ccd_j, psi_j, kx_all, ky_all)
     t_s1 = time.time() - t0
 
@@ -1039,7 +1037,10 @@ def fit_rung2_nonaffine_exposure(
         clean_vignets=exp.vignets,
         bf_2d_ortho=bf_2d_ortho,
         eb_noise=s2["eb_noise"],
-        hyper=dict(shape=s2["hyper"]["shape"], size=s2["hyper"]["size"]),
+        hyper=dict(
+            shape=s2["hyper"]["p_shape"].tolist(),
+            size=s2["hyper"]["p_size"].tolist(),
+        ),
         stage1_diag=diag,
         seconds=round(t_tot, 3),
     )
@@ -1111,13 +1112,14 @@ def select_stars_against_golden_psf(
     """Fit a first PSF to isolated golden stars alone, vet candidates against it in
     size, ellipticity, and pixel residual, and cap training stars golden-first.
 
-    CCDs with fewer than ``cfg.min_golden_per_ccd`` isolated golden training stars
+    CCDs with fewer than ``MIN_GOLDEN_PER_CCD`` isolated golden training stars
     fall back to single-pass selection (``18 < r < 22.5``, capped golden-first) and
     are returned in ``fallback_ccds``. Held-out reserve stars never enter this fit
     or its cuts.
     """
     gold_tr = train_gold_mask & (~exp.reserve)
     cand_tr = cand_mask & (~exp.reserve) & (~gold_tr)
+    fb_pool = gold_tr | (cand_tr & (exp.mag > MAG_MIN) & (exp.mag < 22.5))
     active_ccds = np.unique(exp.ccd[gold_tr | cand_tr])
     n_gold_ccd = np.bincount(exp.ccd[gold_tr], minlength=40)
     fallback_ccds = frozenset(
@@ -1125,10 +1127,9 @@ def select_stars_against_golden_psf(
     )
     if int(np.sum(gold_tr)) < 20 or not np.any(cand_tr):
         all_fb = frozenset(int(c) for c in active_ccds)
-        fb_mask = gold_tr | (cand_tr & (exp.mag > MAG_MIN) & (exp.mag < 22.5))
         return (
             cap_stars_per_ccd_golden_first(
-                exp.eid, exp.ccd, fb_mask, gold_tr, DEFAULT_MAX_STARS_PER_CCD
+                exp.eid, exp.ccd, fb_pool, gold_tr, DEFAULT_MAX_STARS_PER_CCD
             ),
             all_fb,
         )
@@ -1221,10 +1222,9 @@ def select_stars_against_golden_psf(
     selected[idx_keep[step_b_sub]] = True
     if fallback_ccds:
         in_fb = np.isin(exp.ccd, list(fallback_ccds))
-        fb_keep = in_fb & (gold_tr | (cand_tr & (exp.mag > MAG_MIN) & (exp.mag < 22.5)))
-        selected = np.where(in_fb, fb_keep, selected)
+        selected = np.where(in_fb, fb_pool, selected)
     if int(np.sum(selected & gold_tr)) < 20:
-        selected = gold_tr | (cand_tr & (exp.mag > MAG_MIN) & (exp.mag < 22.5))
+        selected = fb_pool
         fallback_ccds = frozenset(int(c) for c in active_ccds)
     return (
         cap_stars_per_ccd_golden_first(

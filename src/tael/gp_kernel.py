@@ -57,6 +57,11 @@ def flux_linear_bf_coord(mag: np.ndarray) -> np.ndarray:
     return (1.0 - np.power(10.0, -0.4 * dm)) / BF_NORM
 
 
+def _huber_weights(res: np.ndarray, huber_k: float) -> np.ndarray:
+    sig = 1.4826 * float(np.median(np.abs(res))) + 1e-8
+    return np.minimum(1.0, huber_k * sig / np.maximum(np.abs(res), 1e-12))
+
+
 def huber_slope(
     x: np.ndarray,
     y: np.ndarray,
@@ -76,17 +81,13 @@ def huber_slope(
         wsum = float(np.sum(wt))
         if wsum <= 1e-18:
             return 0.0
-        xm = float(np.sum(wt * x) / wsum)
-        ym = float(np.sum(wt * y) / wsum)
-        dx = x - xm
-        dy = y - ym
+        dx = x - float(np.sum(wt * x) / wsum)
+        dy = y - float(np.sum(wt * y) / wsum)
         den = float(np.sum(wt * dx * dx))
         if den <= 1e-18:
             return 0.0
         slope = float(np.sum(wt * dx * dy) / den)
-        res = dy - slope * dx
-        sig = 1.4826 * float(np.median(np.abs(res))) + 1e-8
-        rw = np.minimum(1.0, huber_k * sig / np.maximum(np.abs(res), 1e-12))
+        rw = _huber_weights(dy - slope * dx, huber_k)
     return slope
 
 
@@ -110,9 +111,7 @@ def huber_slopes_with_offset(
         for _ in range(n_iter):
             Xw = X * (w * rw)[:, None]
             beta = np.linalg.solve(X.T @ Xw + prior, Xw.T @ y)
-            res = y - X @ beta
-            sig = 1.4826 * float(np.median(np.abs(res))) + 1e-8
-            rw = np.minimum(1.0, huber_k * sig / np.maximum(np.abs(res), 1e-12))
+            rw = _huber_weights(y - X @ beta, huber_k)
         slopes[i] = beta[1]
     return slopes
 
@@ -194,14 +193,19 @@ def _atm_kernel(s: jnp.ndarray, amp: jnp.ndarray, kernel: str) -> jnp.ndarray:
     raise ValueError(f"Unknown kernel {kernel!r}")
 
 
+def _ccd_mode_rms2(params: jnp.ndarray) -> jnp.ndarray:
+    c, l, q = jnp.exp(params[0]), jnp.exp(params[1]), jnp.exp(params[2])
+    return jnp.array([c * c, l * l, l * l, q * q, q * q, q * q])
+
+
 def _gp_cov_padded(
     poly_a, modes_a, xy_a, ccd_a, valid_a,
     poly_b, modes_b, xy_b, ccd_b, valid_b,
     params, kernel: str = "exp",
 ) -> jnp.ndarray:
     """Prior covariance ``K(a, b)`` with dummy padded slots strictly zeroed out."""
-    c, l, q, amp = jnp.exp(params[0]), jnp.exp(params[1]), jnp.exp(params[2]), jnp.exp(params[3])
-    rms2 = jnp.array([c * c, l * l, l * l, q * q, q * q, q * q])
+    rms2 = _ccd_mode_rms2(params)
+    amp = jnp.exp(params[3])
     same = (ccd_a[:, None] == ccd_b[None, :]).astype(jnp.float64)
     K = same * ((modes_a * rms2[None, :]) @ modes_b.T) + poly_a @ poly_b.T
     s = _aniso_distance(xy_a, xy_b, params[4], params[5], params[6])
@@ -235,6 +239,10 @@ def safe_batch_inv(F: np.ndarray, min_eig: float = 1e-4):
 # Module-Level JIT Empirical-Bayes Optimizer (Zero XLA Recompilation)
 # =============================================================================
 
+_EB_LO = np.array([-12.0, -12.0, -12.0, -12.0, np.log(1.0), -1.2, -1.2, np.log(0.25), np.log(1e-4)])
+_EB_HI = np.array([0.0, 0.0, 0.0, 0.0, np.log(120.0), 1.2, 1.2, np.log(6.0), np.log(0.15)])
+
+
 @partial(jax.jit, static_argnums=(7,))
 def _eb_nll_grad_fixed_k(
     vec: jnp.ndarray,
@@ -249,16 +257,13 @@ def _eb_nll_grad_fixed_k(
     """Fast EB NLL + grad when per-CCD jumps are fixed (only atm + noise vary)."""
     y_tr, fvar_tr = y_and_fvar
     vv = valid[:, None] * valid[None, :]
+    lo, hi = jnp.asarray(_EB_LO), jnp.asarray(_EB_HI)
 
     def _loss(v):
-        amp = jnp.exp(jnp.clip(v[3], -12.0, 0.0))
-        log_theta = jnp.clip(v[4], jnp.log(1.0), jnp.log(120.0))
-        a1 = jnp.clip(v[5], -1.2, 1.2)
-        a2 = jnp.clip(v[6], -1.2, 1.2)
-        c_n = jnp.exp(jnp.clip(v[7], jnp.log(0.25), jnp.log(6.0)))
-        fl = jnp.exp(jnp.clip(v[8], jnp.log(1e-4), jnp.log(0.15)))
+        vc = jnp.clip(v, lo, hi)
+        amp, c_n, fl = jnp.exp(vc[3]), jnp.exp(vc[7]), jnp.exp(vc[8])
         diag_add = jnp.where(valid > 0.5, jnp.maximum(c_n * fvar_tr + fl * fl, 1e-12), 1.0)
-        s = _aniso_distance(xy, xy, log_theta, a1, a2)
+        s = _aniso_distance(xy, xy, vc[4], vc[5], vc[6])
         C = K_fixed + _atm_kernel(s, amp, kernel) * vv + jnp.diag(diag_add)
         L_sc, d = _jacobi_cholesky(C)
         y_m = y_tr * valid[:, None]
@@ -272,8 +277,7 @@ def _eb_nll_grad_fixed_k(
 
 @jax.jit
 def _build_k_fixed_padded(poly, modes, ccd, valid, init_params):
-    c, l, q = jnp.exp(init_params[0]), jnp.exp(init_params[1]), jnp.exp(init_params[2])
-    rms2 = jnp.array([c * c, l * l, l * l, q * q, q * q, q * q])
+    rms2 = _ccd_mode_rms2(init_params)
     same = (ccd[:, None] == ccd[None, :]).astype(jnp.float64)
     K = same * ((modes * rms2[None, :]) @ modes.T) + poly @ poly.T
     return K * (valid[:, None] * valid[None, :])
@@ -348,12 +352,8 @@ def fit_eb_gp(
     )
     out = full0.copy()
     out[free_idx_np] = res.x
-    out[:4] = np.clip(out[:4], -12.0, 0.0)
-    out[4] = np.clip(out[4], np.log(1.0), np.log(120.0))
-    out[5:7] = np.clip(out[5:7], -1.2, 1.2)
-    c_noise = float(np.exp(np.clip(out[7], np.log(0.25), np.log(6.0))))
-    floor = float(np.exp(np.clip(out[8], np.log(1e-4), np.log(0.15))))
-    return out[:7], c_noise, floor
+    out = np.clip(out, _EB_LO, _EB_HI)
+    return out[:7], float(np.exp(out[7])), float(np.exp(out[8]))
 
 
 # =============================================================================
@@ -455,8 +455,8 @@ def solve_coupled_fisher_gp_padded(
         )
 
         def _diag_k(p):
-            c, l, q, amp = jnp.exp(p[:4])
-            rms2 = jnp.array([c * c, l * l, l * l, q * q, q * q, q * q])
+            rms2 = _ccd_mode_rms2(p)
+            amp = jnp.exp(p[3])
             return (
                 jnp.sum((geom_te_modes * geom_te_modes) * rms2[None, :], axis=1)
                 + amp * amp
@@ -712,6 +712,20 @@ def solve_stage2_fisher_gp(
     use_added_off = (
         added_size_offset_bins is not None and np.any(~single) and np.any(single)
     )
+    prior_lam = 1.0 / (0.05**2)
+
+    def _shrink_bin_offsets(cur_delta, values, weights, base_shift=None):
+        out = cur_delta.copy()
+        for b_id in range(len(cur_delta)):
+            mb = (~single) & (off_bin_id == b_id)
+            if np.sum(mb) >= 3:
+                wb = float(np.sum(weights[mb]))
+                num = float(np.sum(weights[mb] * values[mb]))
+                if base_shift is not None:
+                    num = wb * (cur_delta[b_id] + num / max(wb, 1e-12) - base_shift)
+                out[b_id] = num / (wb + prior_lam)
+        return out
+
     if use_added_off:
         off_edges = np.asarray(added_size_offset_bins, dtype=np.float64)
         n_off_bins = len(off_edges) - 1
@@ -733,14 +747,7 @@ def solve_stage2_fisher_gp(
             mc = single & (ccd_tr == c_id)
             if np.sum(mc) >= 2:
                 ccd_gmean[c_id] = float(np.sum(w_t0[mc] * y_t0[mc]) / np.sum(w_t0[mc]))
-        prior_lam = 1.0 / (0.05**2)
-        for b_id in range(n_off_bins):
-            mb = (~single) & (off_bin_id == b_id)
-            if np.sum(mb) >= 3:
-                wb = float(np.sum(w_t0[mb]))
-                delta_bin[b_id] = float(
-                    np.sum(w_t0[mb] * (y_t0[mb] - ccd_gmean[ccd_tr[mb]]))
-                ) / (wb + prior_lam)
+        delta_bin = _shrink_bin_offsets(delta_bin, y_t0 - ccd_gmean[ccd_tr], w_t0)
     else:
         off_bin_id = None
         delta_bin = np.zeros(0, dtype=np.float64)
@@ -796,17 +803,7 @@ def solve_stage2_fisher_gp(
                     np.sum(w_t_all[single] * loo_res[single, 2])
                     / np.maximum(np.sum(w_t_all[single]), 1e-12)
                 )
-                prior_lam = 1.0 / (0.05**2)
-                for b_id in range(len(delta_bin)):
-                    mb = (~single) & (off_bin_id == b_id)
-                    if np.sum(mb) >= 3:
-                        wb = float(np.sum(w_t_all[mb]))
-                        rb = float(
-                            np.sum(w_t_all[mb] * loo_res[mb, 2]) / np.maximum(wb, 1e-12)
-                        )
-                        delta_bin[b_id] = (
-                            wb * (delta_bin[b_id] + rb - r_gold)
-                        ) / (wb + prior_lam)
+                delta_bin = _shrink_bin_offsets(delta_bin, loo_res[:, 2], w_t_all, base_shift=r_gold)
 
     pred_mean_out = np.asarray(pred_mean_pad)[:n_te]
 
@@ -820,6 +817,7 @@ def solve_stage2_fisher_gp(
     else:
         loo_shift = np.zeros((n_tr, 3), dtype=np.float64)
 
+    eb_noise = dict(c_noise_g=c_noise_g, floor_g=floor_g, c_noise_t=c_noise_t, floor_t=floor_t)
     return dict(
         pred_mean=pred_mean_out,
         pred_cov=np.asarray(pred_cov_pad)[:n_cov],
@@ -831,15 +829,6 @@ def solve_stage2_fisher_gp(
         rob_w_tr=rob_w_tr,
         bf_slopes_3=bf_slopes_3,
         added_size_offsets=delta_bin.copy(),
-        eb_noise=dict(c_noise_g=c_noise_g, floor_g=floor_g, c_noise_t=c_noise_t, floor_t=floor_t),
-        hyper=dict(
-            shape=p_shape.tolist(),
-            size=p_size.tolist(),
-            p_shape=p_shape,
-            p_size=p_size,
-            c_noise_g=c_noise_g,
-            floor_g=floor_g,
-            c_noise_t=c_noise_t,
-            floor_t=floor_t,
-        ),
+        eb_noise=eb_noise,
+        hyper=dict(p_shape=p_shape, p_size=p_size, **eb_noise),
     )
