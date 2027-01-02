@@ -13,7 +13,7 @@ model in spectral-moment space ``(b_ln, V_DCR)``:
    - Fixed-on-sky WFC optical chromatic ellipticity tensor:
        ``(dg1, dg2)_opt = (M1_opt(x, y), M2_opt(x, y)) / T_psf * d(b_ln)``
    - Chromatic seeing dilution of the achromatic PSF ellipticity:
-       ``(dg1, dg2)_dil = -p_see * (g1_psf, g2_psf) * d(b_ln)``
+       ``(dg1, dg2)_dil = -(p_see + dT_opt(x, y) / T_psf) * (g1_psf, g2_psf) * d(b_ln)``
    where ``b_ln = -<ln(lam / lam_0)>_r`` and ``V_DCR = Var_r[R(lam; z=45 deg)]``
    come from Gaia's colours for stars (``colour_term``) and from ``frostz``'s
    templates for galaxies. The calibrated constants live once in ``colour_term``.

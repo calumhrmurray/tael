@@ -3,7 +3,7 @@
 Unified, bucket-padded, zero-recompilation GP and Schur-complement pixel-Fisher
 engine of ``rung2_nonaffine`` and of ``pipeline``'s exports:
 - Focal-plane polynomial + per-CCD Legendre jumps + wind-anisotropic cross-CCD
-  atmospheric GP kernels (exponential, von Karman),
+  atmospheric exponential GP kernel,
 - Module-level JIT-compiled Empirical Bayes hyperparameter & noise calibration
   (with precomputed fixed covariance blocks and optional CCD-stratified
   subsampling at fixed bucket size for zero per-exposure recompilation),
@@ -399,7 +399,8 @@ def solve_coupled_fisher_gp_padded(
     Because the prior covariance ``K = block_diag(K_g, K_g, K_t)`` is decoupled across
     modes and per-star off-diagonal Fisher correlation is small (median 0.01-0.04),
     factoring three N x N blocks cuts flops 9x and memory 3x versus a dense 3N x 3N
-    Cholesky while converging to < 1e-12 relative residual on the full coupled system.
+    Cholesky while converging to < 1e-12 relative residual for typical off-diagonal
+    Fisher correlations (r <= 0.05, including isolated masked edge stars).
     """
     N_tr = geom_tr_modes.shape[0]
     N_te = geom_te_modes.shape[0]
@@ -595,7 +596,7 @@ def schur_fisher_core3_padded(
 ):
     """Exact bucket-padded 3x3 Schur-complement Fisher ``(F3, h3)`` for ``(g1, g2, ln T)``.
 
-    Uses  FFT padding (``pad=16`` -> 81 = 3^4 on 51x51 stamps) and crops the
+    Uses FFT padding (``pad=16`` -> 83 on 51x51 stamps) and crops the
     pixel sums to the active ``(2*r_box+1)^2`` aperture bounding box.
     """
     dS_ddx, dS_ddy, dg1, dg2, dlnT = stamp_lie_derivatives(s0, offsets, pad=16)

@@ -5,9 +5,9 @@ Written by Calum Murray and Cail Daley.
 `tael` models the point spread function (PSF) of an exposure from its stars across all 40 CCDs and evaluates it at each galaxy, accounting for position, brightness, and colour. **It does not measure galaxy shapes.**
 
 1. **Joint multi-CCD pixel basis (`pixel_field.py`)**: fits one shared exposure mean PSF `P0` (at 0.7-pixel oversampling) plus 6 second-order polynomial modes per CCD, coupled across the focal plane by an eighth-order prior and per-CCD steps in JAX.
-2. **Anisotropic Gaussian process residuals (`gp_kernel.py`, `render.py`)**: interpolates per-star `(e1, e2, size)` residuals across the focal plane with a wind-stretched exponential kernel and maps them back to pixels via derivative images.
-3. **Brightness and colour (`colour_term.py`, `chromatic.py`)**: fits a linear brighter-fatter size slope per exposure (evaluated at zero flux for galaxies) and applies a physical chromatic shift parameterized by `(b_ln, V_DCR)`.
-4. **Leave-one-out diagnostics and evaluation (`star_fit.py`, `star_field.py`, `evaluate.py`)**: stores leave-one-star-out perturbations alongside the `.psf` file and evaluates native-pixel PSF stamps and moments at arbitrary galaxy positions.
+2. **Anisotropic Gaussian process residuals (`gp_kernel.py`, `render.py`)**: interpolates per-star `(g1, g2, ln T)` residuals across the focal plane with a wind-stretched exponential kernel and maps them back to pixels via derivative images.
+3. **Brightness and colour (`colour_term.py`, `chromatic.py`)**: fits a flux-linear brighter-fatter size slope per exposure (evaluated at zero flux for galaxies) and applies a physical chromatic shift parameterized by `(b_ln, V_DCR)`.
+4. **Leave-one-out diagnostics and evaluation (`star_fit.py`, `star_field.py`, `evaluate.py`)**: stores leave-one-star-out perturbations in the `.psf` file (`STAR_FIT`) and evaluates native-pixel PSF stamps and moments at arbitrary galaxy positions.
 
 ## Full 40-CCD forward model example
 

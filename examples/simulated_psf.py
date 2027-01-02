@@ -17,7 +17,7 @@ import numpy as np
 from astropy.io import fits
 from matplotlib.patches import Rectangle
 
-from tael.colour_term import evaluate_chromatic_3_from_header
+from tael.colour_term import V_DCR_REF_ARCSEC2, evaluate_chromatic_3_from_header
 from tael.psfex_reg import CCD_NX, CCD_NY, ccd_center_fp
 
 ARCMIN_PER_PIX = 0.187 / 60.0
@@ -137,15 +137,27 @@ def main():
     atm_e2 = sample_fp_gp(all_x, all_y, rng, ell_par=9500.0, ell_perp=2800.0, angle_deg=34.0, amp=0.015)
 
     # 3. Per-chip height/focus steps (40 CCDs) + physical chromatic shift via tael.colour_term
+    zenith_rad = np.deg2rad(30.0)
+    parang_rad = np.deg2rad(35.0)
+    fwhm_arcsec = 0.72
+    t_psf_arcsec2 = 2.0 * (fwhm_arcsec / 2.3548200450309493) ** 2
     hdr = fits.Header(
-        dict(JPSF_CM="phys_prior", JPSF_ZE=30.0, JPSF_PA=35.0, JPSF_RBL=0.0, JPSF_RVD=0.0, JPSF_S0=0.72)
+        dict(
+            JPSF_CM="phys_prior",
+            JPSF_TZ2=float(np.tan(zenith_rad) ** 2),
+            JPSF_DU1=float(-np.cos(2.0 * parang_rad)),
+            JPSF_DU2=float(-np.sin(2.0 * parang_rad)),
+            JPSF_TPS=float(t_psf_arcsec2),
+            JPSF_RBL=0.0,
+            JPSF_RVD=V_DCR_REF_ARCSEC2,
+        )
     )
     xa = (all_x - x_mid) * ARCMIN_PER_PIX
     ya = (all_y - y_mid) * ARCMIN_PER_PIX
     chrom = evaluate_chromatic_3_from_header(
         hdr,
         np.full(len(all_x), +0.025),
-        np.full(len(all_x), -6e-4),
+        np.full(len(all_x), V_DCR_REF_ARCSEC2 + 6e-4),
         np.ones(len(all_x), dtype=bool),
         xa,
         ya,
