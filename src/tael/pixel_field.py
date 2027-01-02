@@ -16,8 +16,9 @@ Stage 1 (Exact Joint 40-CCD Bayesian Non-Affine Pixel Field):
   - Solves the joint 40-CCD non-affine Legendre pixel field Delta L_{c,m}(x, y)
     = W_env(r) * u_{c,m}(x, y) (40 CCDs x 6 orthonormal Legendre modes) in two
     Huber-reweighted Kronecker-Fourier preconditioned CG passes with:
-      * Exact 40-CCD spatial prior (degree-8 focal-plane polynomial + per-CCD
-        const/lin/quad jumps), split orthogonally into spin-2 and non-spin-2,
+      * Exact block-low-rank spatial prior (degree-8 focal-plane polynomial +
+        per-CCD const/lin/quad jumps), split orthogonally into spin-2 and
+        non-spin-2,
       * Smooth bell-shaped radial envelope W_env(r) tapering cleanly to zero in
         outer sky-dominated wings and seeing-adaptive Fourier OTF bandlimit,
       * Scalar per-star spatial scatter cap preserving exact core-to-wing
@@ -32,22 +33,27 @@ Stage 2 (Unified Fisher-Optimal Cross-CCD GP + Brighter-Fatter + Chromatic):
 """
 
 from dataclasses import dataclass, field, replace
-from functools import partial
+import math
 import os
 import time
 from typing import Optional
 
+from tael import _runtime
+
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+_runtime.configure_xla_gpu()
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy import fft as sp_fft
 
 from tael.chromatic import (
     ChromaticConfig,
     resolve_exposure_chromatic,
 )
 from tael.data import ExposureData
+from tael.evaluate import _resample_matrix as _resample_matrix_np
 from tael.gp_kernel import (
     BF_X_FAINT,
     build_geometry_arrays,
@@ -58,17 +64,23 @@ from tael.gp_kernel import (
     solve_stage2_fisher_gp,
 )
 from tael.render import (
+    BandedLanczos1D,
     CCD_STAR_BUCKETS,
     N_CCDS_FULL,
     STAR_BUCKETS,
+    _dense_slice,
     _resample_matrix_1d,
+    basis_moments_nb,
     centered_real_dft_matrix,
     fourier_shift_2d,
     jax_adaptive_moments,
     model_basis_derivatives,
     next_bucket,
+    on_cpu,
     orthogonalize_against_base6,
     precompute_lanczos_1d,
+    precompute_lanczos_1d_banded,
+    precompute_lanczos_1d_dense_cpu,
     render_ccd_basis_with_mats,
     render_lanczos_batch,
     render_single_stamp_with_mats,
@@ -82,6 +94,7 @@ from tael import star_fit
 
 jax.config.update("jax_enable_x64", True)
 
+_STAGE1_GPU_CHUNK = 512
 
 # Added to the variance of ln T of a star that is not certainly single when
 # per-magnitude-bin added-star size offsets are disabled.
@@ -162,35 +175,335 @@ def _get_real_dft(n_v: int):
     return _Q_DFT_CACHE[n_v]
 
 
-@partial(jax.jit, static_argnums=(1, 2, 3, 4))
 def _precompute_ccd_lanczos(
-    offsets_c: jnp.ndarray,
+    offsets_flat,
     n_v: int,
     n_c: int,
     sampling: float,
     a: int,
 ):
-    """Precompute 1D separable Lanczos matrices ``(kx_c, ky_c)`` for packed 40-CCD tensors."""
-    def _ccd_mats(off_k):
-        kx = jax.vmap(lambda dx: _resample_matrix_1d(n_v, n_c, sampling, dx, a=a))(off_k[:, 0])
-        ky = jax.vmap(lambda dy: _resample_matrix_1d(n_v, n_c, sampling, dy, a=a))(off_k[:, 1])
-        return kx, ky
+    """Precompute 1D separable Lanczos operators for flat Stage-1 training stars."""
+    if on_cpu(offsets_flat):
+        return precompute_lanczos_1d_dense_cpu(
+            np.asarray(offsets_flat, dtype=np.float64), int(n_v), int(n_c), float(sampling), int(a)
+        )
+    return precompute_lanczos_1d(jnp.asarray(offsets_flat, dtype=jnp.float64), int(n_v), int(n_c), float(sampling), int(a))
 
-    return jax.vmap(_ccd_mats)(offsets_c)
+
+def _solve_joint_40ccd_pcg_cpu(
+    res_flat, w_eff_flat, f_flat, psi_flat, ccd_ptr,
+    kx_flat: np.ndarray, ky_flat: np.ndarray,
+    prior: dict,
+    W_env, s_shape, s_size, W_base_real, Q_dft, par, n_v, u_init, maxiter,
+):
+    """Multi-threaded per-CCD OpenBLAS + exact block-low-rank Kronecker-Fourier PCG (zero Numba)."""
+    if isinstance(kx_flat, BandedLanczos1D):
+        kx_flat = _dense_slice(kx_flat, slice(None))
+    if isinstance(ky_flat, BandedLanczos1D):
+        ky_flat = _dense_slice(ky_flat, slice(None))
+    n_ccds = int(len(ccd_ptr) - 1)
+    n_modes = n_ccds * 6
+    n_v_i = int(n_v)
+    n_v2 = n_v_i * n_v_i
+    W_env_np = np.ascontiguousarray(np.asarray(W_env, dtype=np.float64))
+    W_env2_np = W_env_np * W_env_np
+    Q_np = np.ascontiguousarray(np.asarray(Q_dft, dtype=np.float64))
+    QT_np = np.ascontiguousarray(Q_np.T)
+    par_np = np.ascontiguousarray(np.asarray(par, dtype=np.float64))
+    one_p_W = np.ascontiguousarray(1.0 + np.asarray(W_base_real, dtype=np.float64))
+    one_p_W_flat = one_p_W.ravel()
+
+    # Exact 1/4-compressed spin-2 frequency indices (upper-triangular same-parity entries)
+    same_par = 0.5 * (1.0 + par_np[:, None] * par_np[None, :])
+    par_col = par_np[:, None]
+    ii, jj = np.mgrid[:n_v_i, :n_v_i]
+    sh_mask = (same_par > 0.5) & ((ii < jj) | ((ii == jj) & (par_col < 0.0)))
+    sh_i, sh_j = np.nonzero(sh_mask)
+    sh_sign = -par_np[sh_i]
+    sh_off = sh_i != sh_j
+    sh_i_off, sh_j_off, sh_sign_off = sh_i[sh_off], sh_j[sh_off], sh_sign[sh_off]
+    one_p_W_sh = one_p_W[sh_i, sh_j]
+
+    # Exact block-low-rank spatial prior factors (P = D + Phi @ Phi^T)
+    Q0, Q1, Q2 = prior["Q0"], prior["Q1"], prior["Q2"]
+    Q0T, Q1T, Q2T = prior["Q0T"], prior["Q1T"], prior["Q2T"]
+    r0, r1 = Q0.shape[1], Q1.shape[1]
+    sh_p, sz_p = prior["sh"], prior["sz"]
+    s_sh_f, s_sz_f = float(s_shape), float(s_size)
+
+    s_inv_d_sh = s_sh_f * sh_p["inv_d_vec"]
+    s_WP_sh = np.ascontiguousarray(s_sh_f * sh_p["W_P"])
+    W_PT_sh = sh_p["W_PT"]
+    s_inv_d_sz = s_sz_f * sz_p["inv_d_vec"]
+    s_WP_sz = np.ascontiguousarray(s_sz_f * sz_p["W_P"])
+    W_PT_sz = sz_p["W_PT"]
+
+    # Partition active CCDs into load-balanced groups for worker threads
+    n_workers = _runtime.claimed()
+    counts = np.diff(ccd_ptr)
+    active_ccds = [int(c) for c in np.argsort(-counts, kind="mergesort") if counts[c] > 0]
+    n_grp = max(1, min(n_workers, len(active_ccds)))
+    ccd_groups: list[list[int]] = [[] for _ in range(n_grp)]
+    group_loads = [0] * n_grp
+    for c in active_ccds:
+        g = min(range(n_grp), key=lambda k: group_loads[k])
+        ccd_groups[g].append(c)
+        group_loads[g] += int(counts[c])
+
+    kx_T = kx_flat.swapaxes(-1, -2)
+    ky_T = ky_flat.swapaxes(-1, -2)
+    inv_f_flat = np.where(f_flat > 1.0, 1.0 / np.maximum(f_flat, 1.0), 0.0)
+
+    b = np.zeros((n_ccds, 6, n_v_i, n_v_i), dtype=np.float64)
+    diag_data = np.zeros((n_ccds, 6, n_v_i, n_v_i), dtype=np.float64)
+
+    def _rhs_group(c_list):
+        for c in c_list:
+            s0, s1 = int(ccd_ptr[c]), int(ccd_ptr[c + 1])
+            we_c = w_eff_flat[s0:s1]
+            wr_c = we_c * (inv_f_flat[s0:s1, None, None] * res_flat[s0:s1])
+            kx_c = kx_flat[s0:s1]
+            ky_cT = ky_T[s0:s1]
+            psi_c = psi_flat[s0:s1]
+            adj_b = np.matmul(ky_cT, np.matmul(wr_c, kx_c)).reshape(s1 - s0, n_v2)
+            adj_d = np.matmul(ky_cT * ky_cT, np.matmul(we_c, kx_c * kx_c)).reshape(s1 - s0, n_v2)
+            b[c] = (psi_c.T @ adj_b).reshape(6, n_v_i, n_v_i) * W_env_np[None]
+            diag_data[c] = ((psi_c * psi_c).T @ adj_d).reshape(6, n_v_i, n_v_i) * W_env2_np[None]
+
+    _runtime.map_threads(_rhs_group, ccd_groups)
+
+    d_bar = max(0.25 * float(np.mean(np.max(diag_data, axis=(-2, -1)))), 1e-6)
+    inv_sub_sh = 1.0 / (d_bar + (s_sh_f * sh_p["lam_sub"])[:, None] * one_p_W_sh[None, :])
+    inv_dsub_sh = 1.0 / (d_bar + (s_sh_f * sh_p["lam_d_sub"])[:, None] * one_p_W_sh[None, :])
+    inv_d6_sh = 1.0 / (d_bar + (s_sh_f * sh_p["inv_d_6"])[:, None] * one_p_W_sh[None, :])
+    U_sh, UT_sh = sh_p["U"], sh_p["UT"]
+
+    inv_sub_sz = 1.0 / (d_bar + (s_sz_f * sz_p["lam_sub"])[:, None] * one_p_W_flat[None, :])
+    inv_dsub_sz = 1.0 / (d_bar + (s_sz_f * sz_p["lam_d_sub"])[:, None] * one_p_W_flat[None, :])
+    inv_d6_sz = 1.0 / (d_bar + (s_sz_f * sz_p["inv_d_6"])[:, None] * one_p_W_flat[None, :])
+    U_sz, UT_sz = sz_p["U"], sz_p["UT"]
+
+    # Zero-transpose multi-threaded batched real 2D DFT
+    q_slices = [
+        ((i * n_modes) // n_workers, ((i + 1) * n_modes) // n_workers)
+        for i in range(n_workers)
+        if ((i * n_modes) // n_workers) < (((i + 1) * n_modes) // n_workers)
+    ]
+
+    def _q_2d(x_in, L_mat, R_mat):
+        out = np.empty_like(x_in)
+
+        def _do(sl):
+            i0, i1 = sl
+            out[i0:i1] = np.matmul(np.matmul(L_mat, x_in[i0:i1]), R_mat)
+
+        _runtime.map_threads(_do, q_slices)
+        return out
+
+    def _apply_prec(X_modes, U, UT, inv_sub, inv_dsub, inv_d6):
+        M = X_modes.shape[1]
+        X_c = X_modes.reshape(n_ccds, 6, M)
+        Y = np.vstack((
+            Q0T @ X_c[:, 0, :],
+            Q1T @ X_c[:, 1:3, :].reshape(2 * n_ccds, M),
+            Q2T @ X_c[:, 3:6, :].reshape(3 * n_ccds, M),
+        ))
+        Z = U @ (inv_sub * (UT @ Y)) - inv_dsub * Y
+        out = X_c * inv_d6[None, :, :]
+        out[:, 0, :] += Q0 @ Z[:r0]
+        out[:, 1:3, :] += (Q1 @ Z[r0 : r0 + r1]).reshape(n_ccds, 2, M)
+        out[:, 3:6, :] += (Q2 @ Z[r0 + r1 :]).reshape(n_ccds, 3, M)
+        return out.reshape(n_modes, M)
+
+    def _split_pack(xh):
+        xh_sh_p = 0.5 * (xh[:, sh_i, sh_j] - par_np[sh_i][None, :] * xh[:, sh_j, sh_i])
+        xh_sz = xh.copy()
+        xh_sz[:, sh_i, sh_j] -= xh_sh_p
+        xh_sz[:, sh_j_off, sh_i_off] -= sh_sign_off[None, :] * xh_sh_p[:, sh_off]
+        return xh_sh_p, xh_sz
+
+    def _unpack_add(dst, sh_p_vals):
+        dst[:, sh_i, sh_j] += sh_p_vals
+        dst[:, sh_j_off, sh_i_off] += sh_sign_off[None, :] * sh_p_vals[:, sh_off]
+        return dst
+
+    def _precond(r):
+        rh = _q_2d(r.reshape(n_modes, n_v_i, n_v_i), Q_np, QT_np)
+        rh_sh_p, rh_sz = _split_pack(rh)
+        z_sh_p = _apply_prec(rh_sh_p, U_sh, UT_sh, inv_sub_sh, inv_dsub_sh, inv_d6_sh)
+        z_tot = _apply_prec(
+            rh_sz.reshape(n_modes, n_v2), U_sz, UT_sz, inv_sub_sz, inv_dsub_sz, inv_d6_sz
+        ).reshape(n_modes, n_v_i, n_v_i)
+        _unpack_add(z_tot, z_sh_p)
+        return _q_2d(z_tot, QT_np, Q_np).reshape(n_ccds, 6, n_v_i, n_v_i)
+
+    def _matvec(u):
+        hv_data = np.zeros_like(u)
+
+        def _hv_group(c_list):
+            for c in c_list:
+                s0, s1 = int(ccd_ptr[c]), int(ccd_ptr[c + 1])
+                n_s = s1 - s0
+                dL_c = (u[c] * W_env_np[None]).reshape(6, n_v2)
+                psi_c = psi_flat[s0:s1]
+                M_c = (psi_c @ dL_c).reshape(n_s, n_v_i, n_v_i)
+                t1 = np.matmul(ky_flat[s0:s1], M_c)
+                fwd = np.matmul(t1, kx_T[s0:s1])
+                t2 = np.matmul(w_eff_flat[s0:s1] * fwd, kx_flat[s0:s1])
+                adj = np.matmul(ky_T[s0:s1], t2).reshape(n_s, n_v2)
+                hv_data[c] = (psi_c.T @ adj).reshape(6, n_v_i, n_v_i) * W_env_np[None]
+
+        _runtime.map_threads(_hv_group, ccd_groups)
+        uh = _q_2d(u.reshape(n_modes, n_v_i, n_v_i), Q_np, QT_np) * one_p_W[None, :, :]
+        uh_sh_p, uh_sz = _split_pack(uh)
+        p_sh_p = s_inv_d_sh[:, None] * uh_sh_p - s_WP_sh @ (W_PT_sh @ uh_sh_p)
+        uh_sz_2d = uh_sz.reshape(n_modes, n_v2)
+        p_tot = (s_inv_d_sz[:, None] * uh_sz_2d - s_WP_sz @ (W_PT_sz @ uh_sz_2d)).reshape(n_modes, n_v_i, n_v_i)
+        _unpack_add(p_tot, p_sh_p)
+        return hv_data + _q_2d(p_tot, QT_np, Q_np).reshape(n_ccds, 6, n_v_i, n_v_i)
+
+    u_sol = np.ascontiguousarray(np.asarray(u_init, dtype=np.float64)).copy()
+    r = b - _matvec(u_sol) if np.any(u_sol != 0.0) else b.copy()
+    z = _precond(r)
+    p = z.copy()
+    rz = float(np.sum(r * z))
+    b_norm = math.sqrt(max(float(np.sum(b * b)), 1e-30))
+    for _ in range(int(maxiter)):
+        Ap = _matvec(p)
+        pAp = float(np.sum(p * Ap))
+        alpha = rz / pAp if pAp > 1e-30 else 0.0
+        u_sol += alpha * p
+        r -= alpha * Ap
+        z = _precond(r)
+        rz_new = float(np.sum(r * z))
+        beta = rz_new / rz if rz > 1e-30 else 0.0
+        p = z + beta * p
+        rz = rz_new
+    rel_res = math.sqrt(float(np.sum(r * r))) / b_norm
+    return jnp.asarray(u_sol * W_env_np[None, None, :, :]), jnp.asarray(u_sol), jnp.asarray(rel_res)
 
 
-@partial(jax.jit, static_argnums=(16,))
-def _solve_joint_40ccd_pcg(
-    res_c: jnp.ndarray,
-    w_eff_c: jnp.ndarray,
-    f_c: jnp.ndarray,
-    psi_c: jnp.ndarray,
-    kx_c: jnp.ndarray,
-    ky_c: jnp.ndarray,
-    V_sh: jnp.ndarray,
-    lam_sh_sp: jnp.ndarray,
-    V_sz: jnp.ndarray,
-    lam_sz_sp: jnp.ndarray,
+# Fixed-chunk (512-star) GPU Stage-1 kernels: compile ONCE ever across all exposures and star counts!
+@_runtime.gpu_jit
+def _stage1_rhs_chunk_gpu(b_acc, d_acc, res_b, we_b, f_b, p_b, c_b, kx_b, ky_b):
+    inv_f = jnp.where(f_b > 1.0, 1.0 / jnp.maximum(f_b, 1.0), 0.0)
+    wr_b = we_b * (inv_f[:, None, None] * res_b)
+    ky_bT = jnp.swapaxes(ky_b, -2, -1)
+    adj = jnp.matmul(jnp.matmul(ky_bT, wr_b), kx_b)
+    dk = jnp.matmul(jnp.matmul(ky_bT * ky_bT, we_b), kx_b * kx_b)
+    return (
+        b_acc.at[c_b].add(jnp.einsum("km,kij->kmij", p_b, adj)),
+        d_acc.at[c_b].add(jnp.einsum("km,kij->kmij", p_b * p_b, dk)),
+    )
+
+
+@_runtime.gpu_jit
+def _stage1_hv_chunk_gpu(acc, dL, we_b, p_b, c_b, kx_b, ky_b):
+    M = jnp.einsum("km,kmij->kij", p_b, dL[c_b])
+    fwd = jnp.matmul(jnp.matmul(ky_b, M), jnp.swapaxes(kx_b, -2, -1))
+    adj = jnp.matmul(jnp.matmul(jnp.swapaxes(ky_b, -2, -1), we_b * fwd), kx_b)
+    return acc.at[c_b].add(jnp.einsum("km,kij->kmij", p_b, adj))
+
+
+@_runtime.gpu_jit
+def _stage1_prior_matvec_gpu(
+    u: jnp.ndarray,
+    hv_raw: jnp.ndarray,
+    W_env: jnp.ndarray,
+    s_inv_d_sh: jnp.ndarray,
+    s_WP_sh: jnp.ndarray,
+    W_PT_sh: jnp.ndarray,
+    s_inv_d_sz: jnp.ndarray,
+    s_WP_sz: jnp.ndarray,
+    W_PT_sz: jnp.ndarray,
+    one_p_W: jnp.ndarray,
+    Q_dft: jnp.ndarray,
+    par: jnp.ndarray,
+):
+    n_ccds, _, n_v, _ = u.shape
+    n_modes = n_ccds * 6
+    QT = Q_dft.T
+    same_par = 0.5 * (1.0 + par[:, None] * par[None, :])
+    par_col = par[:, None]
+    uh = jnp.matmul(jnp.matmul(Q_dft, u.reshape(n_modes, n_v, n_v)), QT) * one_p_W[None, :, :]
+    uh_sh = (0.5 * same_par * (uh - par_col * jnp.swapaxes(uh, -2, -1))).reshape(n_modes, -1)
+    uh_sz = uh.reshape(n_modes, -1) - uh_sh
+    p_sh = s_inv_d_sh[:, None] * uh_sh - s_WP_sh @ (W_PT_sh @ uh_sh)
+    p_sz = s_inv_d_sz[:, None] * uh_sz - s_WP_sz @ (W_PT_sz @ uh_sz)
+    p_tot = (p_sh + p_sz).reshape(n_modes, n_v, n_v)
+    return hv_raw * W_env[None, None, :, :] + jnp.matmul(jnp.matmul(QT, p_tot), Q_dft).reshape(n_ccds, 6, n_v, n_v)
+
+
+@_runtime.gpu_jit
+def _stage1_precond_gpu(
+    r: jnp.ndarray,
+    Q0: jnp.ndarray,
+    Q1: jnp.ndarray,
+    Q2: jnp.ndarray,
+    U_sh: jnp.ndarray,
+    inv_sub_sh: jnp.ndarray,
+    inv_dsub_sh: jnp.ndarray,
+    inv_d6_sh: jnp.ndarray,
+    U_sz: jnp.ndarray,
+    inv_sub_sz: jnp.ndarray,
+    inv_dsub_sz: jnp.ndarray,
+    inv_d6_sz: jnp.ndarray,
+    Q_dft: jnp.ndarray,
+    par: jnp.ndarray,
+):
+    n_ccds, _, n_v, _ = r.shape
+    n_modes = n_ccds * 6
+    M = n_v * n_v
+    r0, r1 = Q0.shape[1], Q1.shape[1]
+    QT = Q_dft.T
+    same_par = 0.5 * (1.0 + par[:, None] * par[None, :])
+    par_col = par[:, None]
+    rh = jnp.matmul(jnp.matmul(Q_dft, r.reshape(n_modes, n_v, n_v)), QT)
+    rh_sh = 0.5 * same_par * (rh - par_col * jnp.swapaxes(rh, -2, -1))
+    rh_sz = rh - rh_sh
+
+    def _apply(X3, U, inv_sub, inv_dsub, inv_d6):
+        X_c = X3.reshape(n_ccds, 6, M)
+        Y = jnp.concatenate([
+            Q0.T @ X_c[:, 0, :],
+            Q1.T @ X_c[:, 1:3, :].reshape(2 * n_ccds, M),
+            Q2.T @ X_c[:, 3:6, :].reshape(3 * n_ccds, M),
+        ], axis=0)
+        Z = U @ (inv_sub * (U.T @ Y)) - inv_dsub * Y
+        out0 = X_c[:, 0:1, :] * inv_d6[None, 0:1, :] + (Q0 @ Z[:r0])[:, None, :]
+        out1 = X_c[:, 1:3, :] * inv_d6[None, 1:3, :] + (Q1 @ Z[r0 : r0 + r1]).reshape(n_ccds, 2, M)
+        out2 = X_c[:, 3:6, :] * inv_d6[None, 3:6, :] + (Q2 @ Z[r0 + r1 :]).reshape(n_ccds, 3, M)
+        return jnp.concatenate([out0, out1, out2], axis=1).reshape(n_modes, n_v, n_v)
+
+    z_tot = _apply(rh_sh, U_sh, inv_sub_sh, inv_dsub_sh, inv_d6_sh) + _apply(
+        rh_sz, U_sz, inv_sub_sz, inv_dsub_sz, inv_d6_sz
+    )
+    return jnp.matmul(jnp.matmul(QT, z_tot), Q_dft).reshape(n_ccds, 6, n_v, n_v)
+
+
+@_runtime.gpu_jit
+def _pcg_update_x_r_gpu(x, r, p, Ap, rz):
+    pAp = jnp.sum(p * Ap)
+    alpha = jnp.where(pAp > 1e-30, rz / jnp.maximum(pAp, 1e-30), 0.0)
+    return x + alpha * p, r - alpha * Ap
+
+
+@_runtime.gpu_jit
+def _pcg_update_p_gpu(r_new, z_new, p, rz):
+    rz_new = jnp.sum(r_new * z_new)
+    beta = jnp.where(rz > 1e-30, rz_new / jnp.maximum(rz, 1e-30), 0.0)
+    return z_new + beta * p, rz_new
+
+
+def _solve_joint_40ccd_pcg_gpu(
+    res_flat: jnp.ndarray,
+    w_eff_flat: jnp.ndarray,
+    f_flat: jnp.ndarray,
+    psi_flat: jnp.ndarray,
+    ccd_flat: jnp.ndarray,
+    kx_flat: jnp.ndarray,
+    ky_flat: jnp.ndarray,
+    prior: dict,
     W_env: jnp.ndarray,
     s_shape: float,
     s_size: float,
@@ -201,94 +514,132 @@ def _solve_joint_40ccd_pcg(
     u_init: jnp.ndarray,
     maxiter: int,
 ):
-    """Exact Kronecker-Fourier preconditioned CG for the joint 40-CCD non-affine pixel field.
+    """Fixed-512-chunk flat-star Kronecker-Fourier PCG on GPU with exact block-low-rank prior."""
+    n_ccds = int(u_init.shape[0])
+    N_tot = int(psi_flat.shape[0])
+    chunk = _STAGE1_GPU_CHUNK
+    n_chunks = N_tot // chunk
 
-    Uses the centered orthonormal real DFT ``Q_dft`` (avoiding prime-length FFTs), fused
-    spin-2/non-spin-2 splitting, spectral spatial precision in ``_matvec``, precomputed
-    CCD Lanczos matrices, and dynamic ``maxiter`` for single XLA compilation.
-    """
-    inv_f = jnp.where(f_c > 1.0, 1.0 / jnp.maximum(f_c, 1.0), 0.0)
-    w_res_c = w_eff_c * (inv_f[:, :, None, None] * res_c)
-    W_env2 = W_env * W_env
-    kx_cT = jnp.swapaxes(kx_c, -2, -1)
-    ky_cT = jnp.swapaxes(ky_c, -2, -1)
+    # Lazily upload spatial prior factors to GPU once per prior config
+    gpu_p = prior.get("_gpu")
+    if gpu_p is None:
+        sh_p, sz_p = prior["sh"], prior["sz"]
+        gpu_p = dict(
+            Q0=jnp.asarray(prior["Q0"]),
+            Q1=jnp.asarray(prior["Q1"]),
+            Q2=jnp.asarray(prior["Q2"]),
+            inv_d_vec_sh=jnp.asarray(sh_p["inv_d_vec"]),
+            inv_d_6_sh=jnp.asarray(sh_p["inv_d_6"]),
+            W_P_sh=jnp.asarray(sh_p["W_P"]),
+            W_PT_sh=jnp.asarray(sh_p["W_PT"]),
+            U_sh=jnp.asarray(sh_p["U"]),
+            lam_sub_sh=jnp.asarray(sh_p["lam_sub"]),
+            lam_d_sub_sh=jnp.asarray(sh_p["lam_d_sub"]),
+            inv_d_vec_sz=jnp.asarray(sz_p["inv_d_vec"]),
+            inv_d_6_sz=jnp.asarray(sz_p["inv_d_6"]),
+            W_P_sz=jnp.asarray(sz_p["W_P"]),
+            W_PT_sz=jnp.asarray(sz_p["W_PT"]),
+            U_sz=jnp.asarray(sz_p["U"]),
+            lam_sub_sz=jnp.asarray(sz_p["lam_sub"]),
+            lam_d_sub_sz=jnp.asarray(sz_p["lam_d_sub"]),
+        )
+        prior["_gpu"] = gpu_p
 
-    def _ccd_rhs_and_diag(psi_k, kx_k, ky_k, ky_kT, w_res_k, w_eff_k):
-        adj = jnp.matmul(jnp.matmul(ky_kT, w_res_k), kx_k)
-        rhs = jnp.einsum("km,kij->mij", psi_k, adj) * W_env[None, :, :]
-        diag_k = jnp.matmul(jnp.matmul(ky_kT * ky_kT, w_eff_k), kx_k * kx_k)
-        diag = jnp.einsum("km,kij->mij", psi_k * psi_k, diag_k) * W_env2[None, :, :]
-        return rhs, diag
-
-    b, diag_data = jax.vmap(_ccd_rhs_and_diag)(psi_c, kx_c, ky_c, ky_cT, w_res_c, w_eff_c)
-
+    zeros_u = jnp.zeros((n_ccds, 6, int(n_v), int(n_v)), dtype=jnp.float64)
+    b_raw, d_raw = zeros_u, zeros_u
+    for ci in range(n_chunks):
+        s = ci * chunk
+        e = s + chunk
+        b_raw, d_raw = _stage1_rhs_chunk_gpu(
+            b_raw, d_raw,
+            res_flat[s:e], w_eff_flat[s:e], f_flat[s:e], psi_flat[s:e], ccd_flat[s:e], kx_flat[s:e], ky_flat[s:e],
+        )
+    b = b_raw * W_env[None, None, :, :]
+    diag_data = d_raw * (W_env * W_env)[None, None, :, :]
     d_bar = jnp.maximum(0.25 * jnp.mean(jnp.max(diag_data, axis=(-2, -1))), 1e-6)
     one_p_W = 1.0 + W_base_real
-    inv_prec_sh = 1.0 / (d_bar + (s_shape * lam_sh_sp)[:, None, None] * one_p_W[None, :, :])
-    inv_prec_sz = 1.0 / (d_bar + (s_size * lam_sz_sp)[:, None, None] * one_p_W[None, :, :])
-    same_par = 0.5 * (1.0 + par[:, None] * par[None, :])
-    par_col = par[:, None]
-    QT = Q_dft.T
+    w_flat = one_p_W.ravel()
 
-    def _q_fwd(x240):
-        return jnp.matmul(jnp.matmul(Q_dft, x240), QT)
+    s_inv_d_sh = s_shape * gpu_p["inv_d_vec_sh"]
+    s_WP_sh = s_shape * gpu_p["W_P_sh"]
+    s_inv_d_sz = s_size * gpu_p["inv_d_vec_sz"]
+    s_WP_sz = s_size * gpu_p["W_P_sz"]
 
-    def _q_inv(xh240):
-        return jnp.matmul(jnp.matmul(QT, xh240), Q_dft)
+    inv_sub_sh = 1.0 / (d_bar + (s_shape * gpu_p["lam_sub_sh"])[:, None] * w_flat[None, :])
+    inv_dsub_sh = 1.0 / (d_bar + (s_shape * gpu_p["lam_d_sub_sh"])[:, None] * w_flat[None, :])
+    inv_d6_sh = 1.0 / (d_bar + (s_shape * gpu_p["inv_d_6_sh"])[:, None] * w_flat[None, :])
+    inv_sub_sz = 1.0 / (d_bar + (s_size * gpu_p["lam_sub_sz"])[:, None] * w_flat[None, :])
+    inv_dsub_sz = 1.0 / (d_bar + (s_size * gpu_p["lam_d_sub_sz"])[:, None] * w_flat[None, :])
+    inv_d6_sz = 1.0 / (d_bar + (s_size * gpu_p["inv_d_6_sz"])[:, None] * w_flat[None, :])
 
-    def _split_dft(xh):
-        xh_sh = 0.5 * same_par * (xh - par_col * jnp.swapaxes(xh, -2, -1))
-        return xh_sh, xh - xh_sh
+    def _matvec(u_vec):
+        dL = u_vec * W_env[None, None, :, :]
+        hv = zeros_u
+        for ci in range(n_chunks):
+            s = ci * chunk
+            e = s + chunk
+            hv = _stage1_hv_chunk_gpu(
+                hv, dL, w_eff_flat[s:e], psi_flat[s:e], ccd_flat[s:e], kx_flat[s:e], ky_flat[s:e]
+            )
+        return _stage1_prior_matvec_gpu(
+            u_vec, hv, W_env,
+            s_inv_d_sh, s_WP_sh, gpu_p["W_PT_sh"],
+            s_inv_d_sz, s_WP_sz, gpu_p["W_PT_sz"],
+            one_p_W, Q_dft, par,
+        )
 
-    def _precond(r):
-        rh = _q_fwd(r.reshape(N_CCDS_FULL * 6, n_v, n_v))
-        rh_sh, rh_sz = _split_dft(rh)
-        e_sh = (V_sh.T @ rh_sh.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v) * inv_prec_sh
-        z_sh = (V_sh @ e_sh.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        e_sz = (V_sz.T @ rh_sz.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v) * inv_prec_sz
-        z_sz = (V_sz @ e_sz.reshape(N_CCDS_FULL * 6, -1)).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        return _q_inv(z_sh + z_sz).reshape(N_CCDS_FULL, 6, n_v, n_v)
+    def _precond(r_vec):
+        return _stage1_precond_gpu(
+            r_vec, gpu_p["Q0"], gpu_p["Q1"], gpu_p["Q2"],
+            gpu_p["U_sh"], inv_sub_sh, inv_dsub_sh, inv_d6_sh,
+            gpu_p["U_sz"], inv_sub_sz, inv_dsub_sz, inv_d6_sz,
+            Q_dft, par,
+        )
 
-    def _apply_spectral(x_flat, V, lam, scale):
-        return V @ ((scale * lam)[:, None] * (V.T @ x_flat))
-
-    def _ccd_data_hv(u_ccd, psi_k, kx_k, kx_kT, ky_k, ky_kT, w_eff_k):
-        dL_ccd = u_ccd * W_env[None, :, :]
-        M = jnp.einsum("km,mij->kij", psi_k, dL_ccd)
-        fwd = jnp.matmul(jnp.matmul(ky_k, M), kx_kT)
-        adj = jnp.matmul(jnp.matmul(ky_kT, w_eff_k * fwd), kx_k)
-        return jnp.einsum("km,kij->mij", psi_k, adj) * W_env[None, :, :]
-
-    def _matvec(u):
-        hv_data = jax.vmap(_ccd_data_hv)(u, psi_c, kx_c, kx_cT, ky_c, ky_cT, w_eff_c)
-        uh = _q_fwd(u.reshape(N_CCDS_FULL * 6, n_v, n_v)) * one_p_W[None, :, :]
-        uh_sh, uh_sz = _split_dft(uh)
-        p_sh = _apply_spectral(uh_sh.reshape(N_CCDS_FULL * 6, -1), V_sh, lam_sh_sp, s_shape).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        p_sz = _apply_spectral(uh_sz.reshape(N_CCDS_FULL * 6, -1), V_sz, lam_sz_sp, s_size).reshape(N_CCDS_FULL * 6, n_v, n_v)
-        return hv_data + _q_inv(p_sh + p_sz).reshape(N_CCDS_FULL, 6, n_v, n_v)
-
-    r0 = b - _matvec(u_init)
-    z0 = _precond(r0)
-    rz0 = jnp.sum(r0 * z0)
     b_norm = jnp.sqrt(jnp.maximum(jnp.sum(b * b), 1e-30))
-
-    def _body(state):
-        i, x, r, z, p, rz = state
+    r = b - _matvec(u_init)
+    z = _precond(r)
+    p = z
+    rz = jnp.sum(r * z)
+    x = u_init
+    for _ in range(int(maxiter)):
         Ap = _matvec(p)
-        pAp = jnp.sum(p * Ap)
-        alpha = jnp.where(pAp > 1e-30, rz / jnp.maximum(pAp, 1e-30), 0.0)
-        x_new = x + alpha * p
-        r_new = r - alpha * Ap
-        z_new = _precond(r_new)
-        rz_new = jnp.sum(r_new * z_new)
-        beta = jnp.where(rz > 1e-30, rz_new / jnp.maximum(rz, 1e-30), 0.0)
-        return (i + 1, x_new, r_new, z_new, z_new + beta * p, rz_new)
+        x, r = _pcg_update_x_r_gpu(x, r, p, Ap, rz)
+        z = _precond(r)
+        p, rz = _pcg_update_p_gpu(r, z, p, rz)
+    rel_res = jnp.sqrt(jnp.sum(r * r)) / b_norm
+    return x * W_env[None, None, :, :], x, rel_res
 
-    _, u_sol, r_fin, _, _, _ = jax.lax.while_loop(
-        lambda s: s[0] < maxiter, _body, (0, u_init, r0, z0, z0, rz0)
+
+def _solve_joint_40ccd_pcg(
+    res_flat,
+    w_eff_flat,
+    f_flat,
+    psi_flat,
+    ccd_meta,
+    kx_flat,
+    ky_flat,
+    prior: dict,
+    W_env,
+    s_shape,
+    s_size,
+    W_base_real,
+    Q_dft,
+    par,
+    n_v: int,
+    u_init,
+    maxiter: int,
+):
+    """Kronecker-Fourier PCG for the joint multi-CCD non-affine pixel field."""
+    if isinstance(kx_flat, (BandedLanczos1D, np.ndarray)):
+        return _solve_joint_40ccd_pcg_cpu(
+            res_flat, w_eff_flat, f_flat, psi_flat, ccd_meta, kx_flat, ky_flat,
+            prior, W_env, s_shape, s_size, W_base_real, Q_dft, par, n_v, u_init, maxiter,
+        )
+    return _solve_joint_40ccd_pcg_gpu(
+        res_flat, w_eff_flat, f_flat, psi_flat, ccd_meta, kx_flat, ky_flat,
+        prior, W_env, s_shape, s_size, W_base_real, Q_dft, par, n_v, u_init, maxiter,
     )
-    rel_res = jnp.sqrt(jnp.sum(r_fin * r_fin)) / b_norm
-    return u_sol * W_env[None, None, :, :], u_sol, rel_res
 
 
 _SPATIAL_PRIOR_CACHE = {}
@@ -298,35 +649,86 @@ def _get_spatial_prior_eig(
     ccd_rms_shape: tuple,
     ccd_rms_size: tuple,
     fp_poly_rms: float,
-):
-    """Precompute and cache eigendecompositions of the 240x240 spatial priors."""
+) -> dict:
+    """Precompute and cache exact block-low-rank decompositions of the spatial priors.
+
+    Exploits ``P = D + Phi @ Phi^T`` where ``D`` is constant on each of the 3
+    Legendre degree groups (piston, linear, quadratic) and ``Phi`` has rank
+    ``P = 45``:
+      - Exact Woodbury ``P^{-1} = D^{-1} - W_P W_P^T`` for matrix-vector products,
+      - Exact invariant-subspace eigendecomposition on ``Q = block_diag(Q0, Q1, Q2)``
+        (rank ``<= 135``) for arbitrary frequency-dependent preconditioners ``f(P^{-1})``.
+    """
     key = (tuple(ccd_rms_shape), tuple(ccd_rms_size), float(fp_poly_rms))
     if key in _SPATIAL_PRIOR_CACHE:
         return _SPATIAL_PRIOR_CACHE[key]
 
+    n_ccds = N_CCDS_FULL
     nodes, weights = np.polynomial.legendre.leggauss(4)
     u, v = (a.ravel() for a in np.meshgrid(nodes, nodes))
     project = R.ortho_design(u, v) * (np.outer(weights, weights).ravel() / 4.0)[:, None]
     modes = []
-    for c in range(N_CCDS_FULL):
+    for c in range(n_ccds):
         cx, cy = R.ccd_center_fp(c)
         fx_c, fy_c = cx + R.LX * u, cy + R.LY * v
         poly_c = R.focal_plane_poly(fx_c, fy_c)
         modes.append(project.T @ poly_c)
-    Phi = np.concatenate(modes, axis=0) * float(fp_poly_rms)
-    K_fp = Phi @ Phi.T
+    Phi = np.ascontiguousarray(np.concatenate(modes, axis=0) * float(fp_poly_rms), dtype=np.float64)
+    P_dim = Phi.shape[1]
 
-    def _eig(ccd_rms):
+    Phi_r = Phi.reshape(n_ccds, 6, P_dim)
+
+    def _orth_basis(A):
+        U, s, _ = np.linalg.svd(A, full_matrices=False)
+        r = max(1, int(np.sum(s > 1e-13 * max(float(s[0]), 1e-30))))
+        return np.ascontiguousarray(U[:, :r], dtype=np.float64)
+
+    Q0 = _orth_basis(Phi_r[:, 0, :])
+    Q1 = _orth_basis(Phi_r[:, 1:3, :].reshape(2 * n_ccds, P_dim))
+    Q2 = _orth_basis(Phi_r[:, 3:6, :].reshape(3 * n_ccds, P_dim))
+    Phi_sub = np.vstack((
+        Q0.T @ Phi_r[:, 0, :],
+        Q1.T @ Phi_r[:, 1:3, :].reshape(2 * n_ccds, P_dim),
+        Q2.T @ Phi_r[:, 3:6, :].reshape(3 * n_ccds, P_dim),
+    ))
+    r0, r1, r2 = Q0.shape[1], Q1.shape[1], Q2.shape[1]
+
+    def _build_comp(ccd_rms):
         c0, l0, q0 = ccd_rms
-        d_diag = np.tile([c0, l0, l0, q0, q0, q0], N_CCDS_FULL) ** 2 + 1e-10
-        P = K_fp + np.diag(d_diag)
-        w, V = np.linalg.eigh(0.5 * (P + P.T))
-        return (
-            jnp.asarray(V, dtype=jnp.float64),
-            jnp.asarray(1.0 / np.maximum(w, 1e-12), dtype=jnp.float64),
+        d0, d1, d2 = c0 * c0 + 1e-10, l0 * l0 + 1e-10, q0 * q0 + 1e-10
+        inv_d_6 = np.array([1.0 / d0, 1.0 / d1, 1.0 / d1, 1.0 / d2, 1.0 / d2, 1.0 / d2], dtype=np.float64)
+        inv_d_vec = np.tile(inv_d_6, n_ccds)
+
+        # Exact Woodbury factor for P^{-1} = D^{-1} - W_P W_P^T
+        D_inv_Phi = inv_d_vec[:, None] * Phi
+        M_P = np.eye(P_dim, dtype=np.float64) + Phi.T @ D_inv_Phi
+        L_MP = np.linalg.cholesky(0.5 * (M_P + M_P.T))
+        W_P = np.ascontiguousarray(np.linalg.solve(L_MP, D_inv_Phi.T).T, dtype=np.float64)
+
+        # Exact invariant-subspace eigendecomposition on range(Q)
+        d_sub = np.concatenate((np.full(r0, d0), np.full(r1, d1), np.full(r2, d2)))
+        P_sub = np.diag(d_sub) + Phi_sub @ Phi_sub.T
+        w_sub, U = np.linalg.eigh(0.5 * (P_sub + P_sub.T))
+        U = np.ascontiguousarray(U, dtype=np.float64)
+        return dict(
+            inv_d_6=inv_d_6,
+            inv_d_vec=inv_d_vec,
+            W_P=W_P,
+            W_PT=np.ascontiguousarray(W_P.T),
+            U=U,
+            UT=np.ascontiguousarray(U.T),
+            lam_sub=np.ascontiguousarray(1.0 / np.maximum(w_sub, 1e-12), dtype=np.float64),
+            lam_d_sub=np.ascontiguousarray(1.0 / d_sub, dtype=np.float64),
         )
 
-    out = (*_eig(ccd_rms_shape), *_eig(ccd_rms_size))
+    out = dict(
+        n_ccds=n_ccds,
+        Q0=Q0, Q0T=np.ascontiguousarray(Q0.T),
+        Q1=Q1, Q1T=np.ascontiguousarray(Q1.T),
+        Q2=Q2, Q2T=np.ascontiguousarray(Q2.T),
+        sh=_build_comp(ccd_rms_shape),
+        sz=_build_comp(ccd_rms_size),
+    )
     _SPATIAL_PRIOR_CACHE[key] = out
     return out
 
@@ -405,23 +807,46 @@ def _initial_mean_psf_fast(exp: ExposureData, tr_sel: np.ndarray, sampling: floa
     good = (f0 > 500.0) & (exp.snr[tr_sel] > 30.0)
     if good.sum() < 20:
         good = f0 > 100.0
-    normed = (v_tr[good] * m_tr[good]) / f0[good, None, None]
-    n_g = len(normed)
-    n_b = next_bucket(n_g, STAR_BUCKETS)
-    norm_pad = np.zeros((n_b, n_nat, n_nat), dtype=np.float64)
-    off_pad = np.zeros((n_b, 2), dtype=np.float64)
-    norm_pad[:n_g] = normed
-    off_pad[:n_g] = -exp.offsets_fp[tr_sel][good]
-    shifted = np.asarray(fourier_shift_2d(jnp.asarray(norm_pad), 12, jnp.asarray(off_pad)))[:n_g]
+    good_idx = np.flatnonzero(good)
+    n_good = len(good_idx)
+    offsets = -exp.offsets_fp[tr_sel][good_idx]
+    f0_g = f0[good_idx]
+
+    # Chunked SciPy FFT shift keeps peak temporary RAM < 40 MB even at 11k+ stars
+    pad = 12
+    Hp = n_nat + 2 * pad
+    workers = _runtime.claimed()
+    ky = np.fft.fftfreq(Hp)[:, None]
+    kx = np.fft.rfftfreq(Hp)[None, :]
+    shifted = np.empty((n_good, n_nat, n_nat), dtype=np.float64)
+    padded_buf = np.zeros((512, Hp, Hp), dtype=np.float64)
+    chunk = 512
+    for i0 in range(0, n_good, chunk):
+        i1 = min(i0 + chunk, n_good)
+        k = i1 - i0
+        gi = good_idx[i0:i1]
+        pb = padded_buf[:k]
+        pb.fill(0.0)
+        pb[:, pad : pad + n_nat, pad : pad + n_nat] = (
+            v_tr[gi].astype(np.float64) * m_tr[gi]
+        ) / f0_g[i0:i1, None, None]
+        F = sp_fft.rfft2(pb, axes=(-2, -1), workers=workers)
+        off_b = offsets[i0:i1]
+        phase = np.exp(-2j * np.pi * (kx[None] * off_b[:, 0, None, None] + ky[None] * off_b[:, 1, None, None]))
+        F *= phase
+        shifted[i0:i1] = sp_fft.irfft2(F, s=(Hp, Hp), axes=(-2, -1), workers=workers)[
+            :, pad : pad + n_nat, pad : pad + n_nat
+        ]
+    del padded_buf
     med_nat = np.maximum(np.median(shifted, axis=0), 0.0)
+    del shifted
     med_nat /= max(float(med_nat.sum()), 1e-12)
     if sampling == 1.0 and n_mod == n_nat:
         return med_nat
-    up = np.maximum(
-        np.asarray(render_lanczos_batch(jnp.asarray(med_nat)[None], jnp.zeros((1, 2)), 1.0 / sampling, n_mod, a)[0]),
-        0.0,
-    )
-    ren_nat = np.asarray(render_lanczos_batch(jnp.asarray(up)[None], jnp.zeros((1, 2)), sampling, n_nat, a)[0])
+    k_up = _resample_matrix_np(n_nat, n_mod, 1.0 / sampling, 0.0, a=a)
+    up = np.maximum(k_up @ med_nat @ k_up.T, 0.0)
+    k_dn = _resample_matrix_np(n_mod, n_nat, sampling, 0.0, a=a)
+    ren_nat = k_dn @ up @ k_dn.T
     return up / max(float(ren_nat.sum()), 1e-12)
 
 
@@ -434,56 +859,64 @@ def _pack_ccd_tensors(
     s0_p0_np: np.ndarray,
     n_c: int,
     star_floor_s1: float,
+    n_ccds: int = N_CCDS_FULL,
 ):
-    """Pack training stars into fixed-bucket ``(40, K_max, ...)`` tensors for CCD-parallel PCG."""
+    """Pack training stars into flat CCD-sorted tensors (zero empty per-CCD padding)."""
     n_nat = exp.stamp_size
     c0 = (n_nat - n_c) // 2
     sl = slice(c0, c0 + n_c)
 
     ccd_tr = exp.ccd[tr_idx]
-    k_max = next_bucket(int(np.max(np.bincount(ccd_tr, minlength=N_CCDS_FULL))), CCD_STAR_BUCKETS)
+    order = np.argsort(ccd_tr, kind="mergesort")
+    idx_s = tr_idx[order]
+    ccd_s = ccd_tr[order].astype(np.int32)
+    n_real = len(idx_s)
 
-    res_c = np.zeros((N_CCDS_FULL, k_max, n_c, n_c), dtype=np.float64)
-    w_eff_c = np.zeros((N_CCDS_FULL, k_max, n_c, n_c), dtype=np.float64)
-    f_c = np.ones((N_CCDS_FULL, k_max), dtype=np.float64)
-    psi_c = np.zeros((N_CCDS_FULL, k_max, 6), dtype=np.float64)
-    off_c = np.zeros((N_CCDS_FULL, k_max, 2), dtype=np.float64)
-    valid_c = np.zeros((N_CCDS_FULL, k_max), dtype=np.float64)
+    psi_s = np.ascontiguousarray(R.ortho_design(exp.u_fp[idx_s], exp.v_fp[idx_s]), dtype=np.float64)
+    alpha_s = 1.0 / (1.0 + (np.clip(exp.snr[idx_s], 1.0, 2000.0) * star_floor_s1) ** 2)
+    f_s = np.ascontiguousarray(f_hat_np[idx_s], dtype=np.float64)
+    vig_s = exp.vignets[idx_s][:, sl, sl].astype(np.float64)
+    msk_s = exp.masks[idx_s][:, sl, sl].astype(np.float64)
+    s0_s = s0_p0_np[idx_s][:, sl, sl]
+    var_s = var_np[idx_s][:, sl, sl]
 
-    psi_all = R.ortho_design(exp.u_fp[tr_idx], exp.v_fp[tr_idx])
-    alpha_tr = 1.0 / (1.0 + (np.clip(exp.snr[tr_idx], 1.0, 2000.0) * star_floor_s1) ** 2)
+    res_s = np.ascontiguousarray(vig_s - f_s[:, None, None] * s0_s, dtype=np.float64)
+    wt_scale = rob_w_np[order] * alpha_s * (f_s ** 2)
+    w_eff_s = np.ascontiguousarray(msk_s * (wt_scale[:, None, None] / np.maximum(var_s, 1e-12)), dtype=np.float64)
+    off_s = np.ascontiguousarray(exp.offsets_fp[idx_s], dtype=np.float64)
 
-    vig_crop = exp.vignets[tr_idx][:, sl, sl].astype(np.float64)
-    msk_crop = exp.masks[tr_idx][:, sl, sl].astype(np.float64)
-    s0_crop = s0_p0_np[tr_idx][:, sl, sl]
-    var_crop = var_np[tr_idx][:, sl, sl]
+    if on_cpu():
+        ccd_ptr = np.zeros(n_ccds + 1, dtype=np.int32)
+        ccd_ptr[1:] = np.cumsum(np.bincount(ccd_s, minlength=n_ccds), dtype=np.int32)
+        return res_s, w_eff_s, f_s, psi_s, off_s, ccd_ptr
 
-    for c in range(N_CCDS_FULL):
-        loc = np.flatnonzero(ccd_tr == c)
-        k = len(loc)
-        if k == 0:
-            continue
-        f_k = f_hat_np[tr_idx[loc]]
-        res_c[c, :k] = vig_crop[loc] - f_k[:, None, None] * s0_crop[loc]
-        wt_scale = rob_w_np[loc] * alpha_tr[loc] * (f_k**2)
-        w_eff_c[c, :k] = msk_crop[loc] * (wt_scale[:, None, None] / np.maximum(var_crop[loc], 1e-12))
-        f_c[c, :k] = f_k
-        psi_c[c, :k] = psi_all[loc]
-        off_c[c, :k] = exp.offsets_fp[tr_idx[loc]]
-        valid_c[c, :k] = 1.0
-
+    # GPU: pad flat array to multiple of _STAGE1_GPU_CHUNK so fixed-chunk JIT compiles once ever
+    chunk = _STAGE1_GPU_CHUNK
+    n_pad = max(chunk, int(((n_real + chunk - 1) // chunk) * chunk))
+    res_p = np.zeros((n_pad, n_c, n_c), dtype=np.float64)
+    w_eff_p = np.zeros((n_pad, n_c, n_c), dtype=np.float64)
+    f_p = np.ones(n_pad, dtype=np.float64)
+    psi_p = np.zeros((n_pad, 6), dtype=np.float64)
+    off_p = np.zeros((n_pad, 2), dtype=np.float64)
+    ccd_p = np.zeros(n_pad, dtype=np.int32)
+    res_p[:n_real] = res_s
+    w_eff_p[:n_real] = w_eff_s
+    f_p[:n_real] = f_s
+    psi_p[:n_real] = psi_s
+    off_p[:n_real] = off_s
+    ccd_p[:n_real] = ccd_s
     return (
-        jnp.asarray(res_c),
-        jnp.asarray(w_eff_c),
-        jnp.asarray(f_c),
-        jnp.asarray(psi_c),
-        jnp.asarray(off_c),
-        jnp.asarray(valid_c),
+        jnp.asarray(res_p),
+        jnp.asarray(w_eff_p),
+        jnp.asarray(f_p),
+        jnp.asarray(psi_p),
+        jnp.asarray(off_p),
+        jnp.asarray(ccd_p),
     )
 
 
 def _prepare_padded_arrays(exp: ExposureData, cfg: Rung2NonAffineConfig) -> dict:
-    """Build padded exposure arrays and precomputed 1D Lanczos matrices once per exposure."""
+    """Build exposure arrays and precomputed 1D Lanczos operators once per exposure."""
     n_nat = exp.stamp_size
     sampling = float(cfg.sampling)
     a = int(cfg.lanczos_a)
@@ -492,7 +925,8 @@ def _prepare_padded_arrays(exp: ExposureData, cfg: Rung2NonAffineConfig) -> dict
         n_mod += 1
 
     N = exp.n_stars
-    N_pad = next_bucket(N, STAR_BUCKETS)
+    cpu = on_cpu()
+    N_pad = N if cpu else next_bucket(N, STAR_BUCKETS)
 
     msk_pad = np.zeros((N_pad, n_nat, n_nat), dtype=bool)
     sky_var_pad = np.ones(N_pad, dtype=np.float64)
@@ -509,8 +943,13 @@ def _prepare_padded_arrays(exp: ExposureData, cfg: Rung2NonAffineConfig) -> dict
     psi_pad[:N] = R.ortho_design(exp.u_fp, exp.v_fp)
 
     off_j = jnp.asarray(off_pad)
-    kx_all, ky_all = precompute_lanczos_1d(off_j, n_mod, n_nat, sampling, a)
-    kx_zero, ky_zero = precompute_lanczos_1d(jnp.zeros((1, 2), dtype=jnp.float64), n_mod, n_nat, sampling, a)
+    if cpu:
+        kx_all, ky_all = precompute_lanczos_1d_banded(off_pad, n_mod, n_nat, sampling, a)
+    else:
+        kx_all, ky_all = precompute_lanczos_1d(off_j, n_mod, n_nat, sampling, a)
+    k0_np = _resample_matrix_np(n_mod, n_nat, sampling, 0.0, a=a)[None, :, :]
+    kx_zero = jnp.asarray(k0_np)
+    ky_zero = jnp.asarray(k0_np)
     yy, xx = np.mgrid[:n_nat, :n_nat]
     ap20 = jnp.asarray((np.hypot(xx - n_nat // 2, yy - n_nat // 2) <= 20.0).astype(np.float64))
     alpha_all = 1.0 / (1.0 + (np.clip(exp.snr, 1.0, 2000.0) * cfg.star_floor_s1) ** 2)
@@ -540,7 +979,11 @@ def _fit_mean_psf(
     vig_pad[:N] = exp.vignets.astype(np.float64)
     vig_j = jnp.asarray(vig_pad)
 
-    P0_init = jnp.asarray(_initial_mean_psf_fast(exp, tr_base, sampling, n_mod, a), dtype=jnp.float64)
+    p0_warm = base.get("_p0_warm")
+    if p0_warm is not None:
+        P0_init = p0_warm
+    else:
+        P0_init = jnp.asarray(_initial_mean_psf_fast(exp, tr_base, sampling, n_mod, a), dtype=jnp.float64)
     s0_init = render_single_stamp_with_mats(P0_init, base["kx_all"], base["ky_all"])
     f_hat, var, chi2_init = flux_and_smooth_var_jax(
         vig_j, base["msk_j"], s0_init, base["sky_var_j"], base["inv_gain_j"]
@@ -556,16 +999,43 @@ def _fit_mean_psf(
     w_p0 = (base["msk_j"].astype(jnp.float64) * base["ap20"][None]) / var
     P0 = solve_weighted_pixel_image_cg_with_mats(
         vig_j, w_p0, f_hat, base["kx_all"], base["ky_all"], jnp.asarray(val_p0),
-        cfg.lap_reg_p0, cfg.outer_reg_p0, sampling, cfg.n_cg_p0,
+        cfg.lap_reg_p0, cfg.outer_reg_p0, sampling, cfg.n_cg_p0, x_init=p0_warm,
     )
-    p0_nat0 = render_single_stamp_with_mats(P0, base["kx_zero"], base["ky_zero"])
-    p0_sum = float(jnp.sum(p0_nat0))
+    k0 = np.asarray(base["kx_zero"][0], dtype=np.float64)
+    p0_nat0_np = (k0 @ np.asarray(P0, dtype=np.float64) @ k0.T)[None]
+    p0_sum = float(np.sum(p0_nat0_np))
     P0 = P0 / max(p0_sum, 1e-12)
-    return dict(base, P0=P0, p0_nat=p0_nat0 / max(p0_sum, 1e-12), vig_j=vig_j)
+    return dict(base, P0=P0, p0_nat=jnp.asarray(p0_nat0_np / max(p0_sum, 1e-12)), vig_j=vig_j)
 
 
 # @sc [decision:star_selection_psf.psf_star_background]
 SKY_MIN_RADIUS = 18.0  # native px: where a star's leftover sky is measured
+
+
+def _clipped_outskirts_sky_np(vignets, model, flux, masks, sky_std, r_min):
+    """Chunked vectorized 6-iteration 3-sigma clipped mean sky beyond ``r_min``."""
+    N, H, W = vignets.shape
+    yy, xx = np.mgrid[:H, :W]
+    out_mask = ((xx - W // 2) ** 2 + (yy - H // 2) ** 2) > (r_min * r_min)
+    oy, ox = np.nonzero(out_mask)
+    level = np.zeros(N, dtype=np.float64)
+    n_kept = np.zeros(N, dtype=np.int32)
+    chunk = 512
+    for i0 in range(0, N, chunk):
+        i1 = min(i0 + chunk, N)
+        k = i1 - i0
+        r = vignets[i0:i1, oy, ox].astype(np.float64) - flux[i0:i1, None] * model[i0:i1, oy, ox]
+        m = masks[i0:i1, oy, ox]
+        sig3 = 3.0 * sky_std[i0:i1, None]
+        sky = np.zeros(k, dtype=np.float64)
+        cnt = np.zeros(k, dtype=np.int32)
+        for _ in range(6):
+            keep = m & (np.abs(r - sky[:, None]) < sig3)
+            cnt = np.sum(keep, axis=1, dtype=np.int32)
+            sky = np.sum(np.where(keep, r, 0.0), axis=1) / np.maximum(cnt, 1)
+        level[i0:i1] = sky
+        n_kept[i0:i1] = cnt
+    return level, n_kept
 
 
 def without_leftover_sky(
@@ -589,16 +1059,13 @@ def without_leftover_sky(
     m = _fit_mean_psf(exp, cfg, tr_base, pre=pre)
     N = exp.n_stars
     model = render_single_stamp_with_mats(m["P0"], m["kx_all"], m["ky_all"])
-    flux, _, _ = flux_and_smooth_var_jax(m["vig_j"], m["msk_j"], model, m["sky_var_j"], m["inv_gain_j"])
-    rest = exp.vignets - np.asarray(flux[:, None, None] * model)[:N]
-    x = np.arange(exp.stamp_size) - exp.stamp_size // 2
-    outskirts = exp.masks & (np.hypot(x[None, :], x[:, None]) > SKY_MIN_RADIUS)
-    sky = np.zeros((N, 1, 1))
-    for _ in range(6):
-        k = outskirts & (np.abs(rest - sky) < 3.0 * exp.sky_std[:, None, None])
-        sky = np.sum(rest * k, axis=(1, 2), keepdims=True) / np.maximum(np.sum(k, axis=(1, 2), keepdims=True), 1)
-    level, flux = sky[:, 0, 0], np.asarray(flux)[:N]
-    pool = tr_base & (np.sum(k, axis=(1, 2)) > 0)
+    flux_j, _, _ = flux_and_smooth_var_jax(m["vig_j"], m["msk_j"], model, m["sky_var_j"], m["inv_gain_j"])
+    flux = np.asarray(flux_j, dtype=np.float64)[:N]
+    model_np = np.asarray(model, dtype=np.float64)[:N]
+    level, n_kept = _clipped_outskirts_sky_np(
+        exp.vignets, model_np, flux, exp.masks, np.asarray(exp.sky_std, dtype=np.float64), float(SKY_MIN_RADIUS)
+    )
+    pool = tr_base & (n_kept > 0)
     wing, use = 0.0, pool
     for _ in range(6):
         if int(np.sum(use)) < 2:
@@ -607,10 +1074,11 @@ def without_leftover_sky(
         wing, const = np.polyfit(flux[use], level[use], 1)
         off = np.abs(level - wing * flux - const)
         use = pool & (off < 4.0 * np.median(off[use]))
-    sky = sky - wing * flux[:, None, None]
+    sky = level - wing * flux
     out_exp = replace(
-        exp, vignets=np.where(exp.masks, exp.vignets - sky, 0.0).astype(np.float32), sky=sky[:, 0, 0],
+        exp, vignets=np.where(exp.masks, exp.vignets - sky[:, None, None], 0.0).astype(np.float32), sky=sky,
     )
+    pre["_p0_warm"] = m["P0"]
     return (out_exp, pre) if _return_pre else out_exp
 
 
@@ -657,9 +1125,7 @@ def fit_rung2_stage1(
     W_env, s_sh, s_sz, W_base_real, Q_dft, par = _calibrate_pixel_priors(
         P0_np[v_start:v_end, v_start:v_end], sigma_psf_nat, cfg
     )
-    V_sh, lam_sh_sp, V_sz, lam_sz_sp = _get_spatial_prior_eig(
-        cfg.ccd_rms_shape, cfg.ccd_rms_size, cfg.fp_poly_rms
-    )
+    prior = _get_spatial_prior_eig(cfg.ccd_rms_shape, cfg.ccd_rms_size, cfg.fp_poly_rms)
 
     f_np = np.asarray(f_hat)[:N]
     var_np = np.asarray(var)[:N]
@@ -667,21 +1133,30 @@ def fit_rung2_stage1(
     tr_s1_idx = np.flatnonzero(tr_base & (f_np > 100.0) & np.all(np.isfinite(var_np), axis=(1, 2)))
 
     rob_w_s1 = np.ones(len(tr_s1_idx), dtype=np.float64)
-    res_c, w_eff_c, f_c, psi_c, off_c, _ = _pack_ccd_tensors(
+    res_c, w_eff_c, f_c, psi_c, off_c, ccd_meta = _pack_ccd_tensors(
         exp, tr_s1_idx, f_np, var_np, rob_w_s1, s0_p0_np, n_c, cfg.star_floor_s1
     )
     kx_c, ky_c = _precompute_ccd_lanczos(off_c, n_v, n_c, sampling, a)
     u_zero = jnp.zeros((N_CCDS_FULL, 6, n_v, n_v), dtype=jnp.float64)
     dL_1, u_1, rel_res_1 = _solve_joint_40ccd_pcg(
-        res_c, w_eff_c, f_c, psi_c, kx_c, ky_c,
-        V_sh, lam_sh_sp, V_sz, lam_sz_sp,
-        W_env, s_sh, s_sz, W_base_real, Q_dft, par, n_v, u_zero, cfg.n_pcg_pass1,
+        res_c, w_eff_c, f_c, psi_c, ccd_meta, kx_c, ky_c,
+        prior, W_env, s_sh, s_sz, W_base_real, Q_dft, par, n_v, u_zero, cfg.n_pcg_pass1,
     )
 
-    L_p0 = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(P0[None])
-    L_glob_1 = L_p0.at[:, :, v_start:v_end, v_start:v_end].add(dL_1)
-    piston_nat_1 = render_lanczos_batch(L_glob_1[:, 0], jnp.zeros((N_CCDS_FULL, 2)), sampling, n_nat, a)
-    L_glob_1 = L_glob_1 / jnp.maximum(jnp.sum(piston_nat_1, axis=(1, 2)), 0.5)[:, None, None, None]
+    if on_cpu(P0):
+        L_glob_1_np = np.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=np.float64)
+        L_glob_1_np[:, 0] = np.asarray(P0, dtype=np.float64)[None]
+        L_glob_1_np[:, :, v_start:v_end, v_start:v_end] += np.asarray(dL_1, dtype=np.float64)
+        ky0 = np.asarray(ky_zero[0], dtype=np.float64)
+        kx0 = np.asarray(kx_zero[0], dtype=np.float64)
+        piston_nat_1 = np.matmul(np.matmul(ky0, L_glob_1_np[:, 0]), kx0.T)
+        L_glob_1_np /= np.maximum(np.sum(piston_nat_1, axis=(1, 2)), 0.5)[:, None, None, None]
+        L_glob_1 = jnp.asarray(L_glob_1_np)
+    else:
+        L_p0 = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(P0[None])
+        L_glob_1 = L_p0.at[:, :, v_start:v_end, v_start:v_end].add(dL_1)
+        piston_nat_1 = jnp.einsum("ij,cjk,lk->cil", ky_zero[0], L_glob_1[:, 0], kx_zero[0])
+        L_glob_1 = L_glob_1 / jnp.maximum(jnp.sum(piston_nat_1, axis=(1, 2)), 0.5)[:, None, None, None]
 
     s0_1 = render_ccd_basis_with_mats(L_glob_1, ccd_j, psi_j, kx_all, ky_all)
     f_hat, var, chi2_1 = flux_and_smooth_var_jax(vig_j, msk_j, s0_1, sky_var_j, inv_gain_j)
@@ -701,26 +1176,50 @@ def fit_rung2_stage1(
         f_hat, kx_all, ky_all, jnp.asarray(val_p0_2),
         cfg.lap_reg_p0 * 2.0, cfg.outer_reg_p0, sampling, 20,
     )
-    u1_mean0 = jnp.mean(u_1[:, 0], axis=0)
-    P0 = (P0 + dP0).at[v_start:v_end, v_start:v_end].add(u1_mean0 * W_env)
-    p0_sum = float(jnp.sum(render_single_stamp_with_mats(P0, kx_zero, ky_zero)))
-    P0 = P0 / max(p0_sum, 1e-12)
-    u_1_warm = u_1.at[:, 0].add(-u1_mean0[None])
-    L_p0 = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(P0[None])
+    if on_cpu(P0):
+        u1_np = np.asarray(u_1, dtype=np.float64)
+        u1_mean0_np = np.mean(u1_np[:, 0], axis=0)
+        P0_np_u = np.asarray(P0, dtype=np.float64) + np.asarray(dP0, dtype=np.float64)
+        P0_np_u[v_start:v_end, v_start:v_end] += u1_mean0_np * W_env
+        k0_np = np.asarray(kx_zero[0], dtype=np.float64)
+        p0_sum = float(np.sum(k0_np @ P0_np_u @ k0_np.T))
+        P0_np_u /= max(p0_sum, 1e-12)
+        P0 = jnp.asarray(P0_np_u)
+        u_1_warm_np = u1_np.copy()
+        u_1_warm_np[:, 0] -= u1_mean0_np[None]
+        u_1_warm = jnp.asarray(u_1_warm_np)
+    else:
+        u1_mean0 = jnp.mean(u_1[:, 0], axis=0)
+        P0 = (P0 + dP0).at[v_start:v_end, v_start:v_end].add(u1_mean0 * W_env)
+        k0_np = np.asarray(kx_zero[0], dtype=np.float64)
+        p0_sum = float(np.sum(k0_np @ np.asarray(P0, dtype=np.float64) @ k0_np.T))
+        P0 = P0 / max(p0_sum, 1e-12)
+        u_1_warm = u_1.at[:, 0].add(-u1_mean0[None])
     s0_p0_np = np.asarray(render_single_stamp_with_mats(P0, kx_all, ky_all))[:N]
 
-    res_c2, w_eff_c2, f_c2, psi_c2, _, _ = _pack_ccd_tensors(
+    res_c2, w_eff_c2, f_c2, psi_c2, _, ccd_meta2 = _pack_ccd_tensors(
         exp, tr_s1_idx, f_np, var_np, rob_w_s1, s0_p0_np, n_c, cfg.star_floor_s1
     )
     dL_2, _, rel_res_2 = _solve_joint_40ccd_pcg(
-        res_c2, w_eff_c2, f_c2, psi_c2, kx_c, ky_c,
-        V_sh, lam_sh_sp, V_sz, lam_sz_sp,
-        W_env, s_sh, s_sz, W_base_real, Q_dft, par, n_v, u_1_warm, cfg.n_pcg_pass2,
+        res_c2, w_eff_c2, f_c2, psi_c2, ccd_meta2, kx_c, ky_c,
+        prior, W_env, s_sh, s_sz, W_base_real, Q_dft, par, n_v, u_1_warm, cfg.n_pcg_pass2,
     )
+    del kx_c, ky_c, res_c, w_eff_c, res_c2, w_eff_c2
 
-    L_glob_40 = L_p0.at[:, :, v_start:v_end, v_start:v_end].add(dL_2)
-    piston_nat_2 = render_lanczos_batch(L_glob_40[:, 0], jnp.zeros((N_CCDS_FULL, 2)), sampling, n_nat, a)
-    L_glob_40 = L_glob_40 / jnp.maximum(jnp.sum(piston_nat_2, axis=(1, 2)), 0.5)[:, None, None, None]
+    if on_cpu(P0):
+        L_glob_40_np = np.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=np.float64)
+        L_glob_40_np[:, 0] = np.asarray(P0, dtype=np.float64)[None]
+        L_glob_40_np[:, :, v_start:v_end, v_start:v_end] += np.asarray(dL_2, dtype=np.float64)
+        ky0 = np.asarray(ky_zero[0], dtype=np.float64)
+        kx0 = np.asarray(kx_zero[0], dtype=np.float64)
+        piston_nat_2 = np.matmul(np.matmul(ky0, L_glob_40_np[:, 0]), kx0.T)
+        L_glob_40_np /= np.maximum(np.sum(piston_nat_2, axis=(1, 2)), 0.5)[:, None, None, None]
+        L_glob_40 = jnp.asarray(L_glob_40_np)
+    else:
+        L_p0 = jnp.zeros((N_CCDS_FULL, 6, n_mod, n_mod), dtype=jnp.float64).at[:, 0].set(P0[None])
+        L_glob_40 = L_p0.at[:, :, v_start:v_end, v_start:v_end].add(dL_2)
+        piston_nat_2 = jnp.einsum("ij,cjk,lk->cil", ky_zero[0], L_glob_40[:, 0], kx_zero[0])
+        L_glob_40 = L_glob_40 / jnp.maximum(jnp.sum(piston_nat_2, axis=(1, 2)), 0.5)[:, None, None, None]
     s0_s1 = render_ccd_basis_with_mats(L_glob_40, ccd_j, psi_j, kx_all, ky_all)
     t_s1 = time.time() - t0
 
@@ -800,36 +1299,58 @@ def fit_2d_bf_stamp_stage1(
     return bf_2d_ortho, x_bar
 
 
+@_runtime.gpu_jit(static_argnums=(3,))
+def _basis_moments_gpu_impl(L_nat_40, ccd_pad, psi_pad, chunk_size: int = 256):
+    N = ccd_pad.shape[0]
+    n_chunks = N // chunk_size
+    g1_out = jnp.empty(N, dtype=jnp.float64)
+    g2_out = jnp.empty(N, dtype=jnp.float64)
+    T_out = jnp.empty(N, dtype=jnp.float64)
+
+    def _body(ci, carry):
+        g1a, g2a, Ta = carry
+        s = ci * chunk_size
+        c_b = jax.lax.dynamic_slice(ccd_pad, (s,), (chunk_size,))
+        p_b = jax.lax.dynamic_slice(psi_pad, (s, 0), (chunk_size, 6))
+        st = jnp.einsum("nm,nmij->nij", p_b, L_nat_40[c_b])
+        g1_c, g2_c, T_c = jax_adaptive_moments(st)
+        return (
+            jax.lax.dynamic_update_slice(g1a, g1_c, (s,)),
+            jax.lax.dynamic_update_slice(g2a, g2_c, (s,)),
+            jax.lax.dynamic_update_slice(Ta, T_c, (s,)),
+        )
+
+    return jax.lax.fori_loop(0, n_chunks, _body, (g1_out, g2_out, T_out))
+
+
 def _basis_moments_chunked(
     L_nat_40: jnp.ndarray,
     ccd: np.ndarray,
     psi: np.ndarray,
     chunk_size: int = 256,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute adaptive moments of linear combinations of ``L_nat_40`` in fixed chunks.
-
-    Avoids materializing ``(N, 6, H, W)`` or ``(6840, H, W)`` stamp tensors and keeps a
-    single fixed XLA batch shape across star and grid-node evaluations.
-    """
+    """Compute adaptive moments of linear combinations of ``L_nat_40`` without materializing
+    the full stamp tensor."""
     n = len(ccd)
-    H, W = int(L_nat_40.shape[-2]), int(L_nat_40.shape[-1])
-    L_np = np.asarray(L_nat_40)
-    g1_out = np.empty(n, dtype=np.float64)
-    g2_out = np.empty(n, dtype=np.float64)
-    T_out = np.empty(n, dtype=np.float64)
-    buf = np.zeros((chunk_size, H, W), dtype=np.float64)
-    for i0 in range(0, n, chunk_size):
-        i1 = min(i0 + chunk_size, n)
-        k = i1 - i0
-        st = np.einsum("nm,nmij->nij", psi[i0:i1], L_np[ccd[i0:i1]])
-        buf[:k] = st
-        if k < chunk_size:
-            buf[k:] = st[0]
-        g1_c, g2_c, T_c = jax_adaptive_moments(jnp.asarray(buf))
-        g1_out[i0:i1] = np.asarray(g1_c)[:k]
-        g2_out[i0:i1] = np.asarray(g2_c)[:k]
-        T_out[i0:i1] = np.asarray(T_c)[:k]
-    return g1_out, g2_out, T_out
+    if n == 0:
+        e = np.empty(0, dtype=np.float64)
+        return e, e.copy(), e.copy()
+    if on_cpu(L_nat_40):
+        return basis_moments_nb(
+            np.ascontiguousarray(np.asarray(L_nat_40, dtype=np.float64)),
+            np.ascontiguousarray(ccd, dtype=np.int32),
+            np.ascontiguousarray(psi, dtype=np.float64),
+        )
+    n_pad = int(((n + chunk_size - 1) // chunk_size) * chunk_size)
+    ccd_p = np.zeros(n_pad, dtype=np.int32)
+    psi_p = np.zeros((n_pad, 6), dtype=np.float64)
+    ccd_p[:n] = ccd
+    psi_p[:n] = psi
+    if n < n_pad:
+        ccd_p[n:] = ccd[0]
+        psi_p[n:] = psi[0]
+    g1_j, g2_j, T_j = _basis_moments_gpu_impl(L_nat_40, jnp.asarray(ccd_p), jnp.asarray(psi_p), chunk_size)
+    return np.asarray(g1_j)[:n], np.asarray(g2_j)[:n], np.asarray(T_j)[:n]
 
 
 def prepare_stage2_inputs(
@@ -884,8 +1405,6 @@ def prepare_stage2_inputs(
         & (np.abs(theta3_mle[:, 1]) < 0.10)
         & (np.abs(theta3_mle[:, 2]) < 0.35)
     )
-    # Inflate size variance on non-single stars so they constrain shape alone when
-    # added-star size offsets are disabled or on CCDs that fell back for lack of golden stars.
     if cfg.added_size_offset_bins is None:
         k = good_star & ~exp.single
     elif fallback_ccds:
@@ -901,14 +1420,7 @@ def prepare_stage2_inputs(
     use_chrom = cfg.chromatic.mode != "none"
     P0_np = np.asarray(P0)
     if use_chrom:
-        ccd_mean_nat = render_lanczos_batch(
-            L_glob_40[:, 0],
-            jnp.zeros((N_CCDS_FULL, 2), dtype=jnp.float64),
-            float(s1["sampling"]),
-            int(n_nat),
-            int(s1["lanczos_a"]),
-        )
-        g1_c40, g2_c40, _ = jax_adaptive_moments(ccd_mean_nat)
+        g1_c40, g2_c40, _ = jax_adaptive_moments(L_nat_40[:, 0])
         g_ccd_40 = np.column_stack([np.asarray(g1_c40), np.asarray(g2_c40)])
         chrom_ctx = resolve_exposure_chromatic(
             exp,
@@ -990,7 +1502,7 @@ def fit_rung2_nonaffine_exposure(
     if use_chrom:
         delta_3 = delta_3 + chrom_ctx["shift"]
 
-    ccd_deriv3_40 = jax.vmap(model_basis_derivatives)(L_glob_40[:, 0])
+    ccd_deriv3_40 = model_basis_derivatives(L_glob_40[:, 0])
     delta_3_pad = np.zeros((N_pad, 3), dtype=np.float64)
     delta_3_pad[:N] = delta_3
     pred_native_pad = render_stage2_with_mats(
@@ -1166,12 +1678,35 @@ def select_stars_against_golden_psf(
     n_sub = sub1.n_stars
     pred = r_p1["pred_native_fp"]
     clean_vig = r_p1["clean_vignets"]
-    pred_j = jnp.asarray(pred, dtype=jnp.float64)
-    vig_j = jnp.asarray(clean_vig, dtype=jnp.float64)
-    msk_j = jnp.asarray(sub1.masks)
-    sky_var_j = jnp.asarray(sub1.sky_std**2, dtype=jnp.float64)
-    inv_gain_j = jnp.asarray(1.0 / np.maximum(sub1.gain, 1e-6), dtype=jnp.float64)
-    off_j = jnp.asarray(sub1.offsets_fp, dtype=jnp.float64)
+    n_sub_pad = n_sub if on_cpu() else next_bucket(n_sub, STAR_BUCKETS)
+    ny, nx = clean_vig.shape[1:]
+    if n_sub_pad > n_sub:
+        pred_p = np.zeros((n_sub_pad, ny, nx), dtype=np.float64)
+        vig_p = np.zeros((n_sub_pad, ny, nx), dtype=np.float64)
+        msk_p = np.zeros((n_sub_pad, ny, nx), dtype=bool)
+        sky_p = np.ones(n_sub_pad, dtype=np.float64)
+        ig_p = np.ones(n_sub_pad, dtype=np.float64)
+        off_p = np.zeros((n_sub_pad, 2), dtype=np.float64)
+        pred_p[:n_sub] = pred
+        vig_p[:n_sub] = clean_vig
+        msk_p[:n_sub] = sub1.masks
+        sky_p[:n_sub] = sub1.sky_std**2
+        ig_p[:n_sub] = 1.0 / np.maximum(sub1.gain, 1e-6)
+        off_p[:n_sub] = sub1.offsets_fp
+    else:
+        pred_p = pred
+        vig_p = clean_vig
+        msk_p = sub1.masks
+        sky_p = sub1.sky_std**2
+        ig_p = 1.0 / np.maximum(sub1.gain, 1e-6)
+        off_p = sub1.offsets_fp
+
+    pred_j = jnp.asarray(pred_p, dtype=jnp.float64)
+    vig_j = jnp.asarray(vig_p, dtype=jnp.float64)
+    msk_j = jnp.asarray(msk_p)
+    sky_var_j = jnp.asarray(sky_p, dtype=jnp.float64)
+    inv_gain_j = jnp.asarray(ig_p, dtype=jnp.float64)
+    off_j = jnp.asarray(off_p, dtype=jnp.float64)
 
     f_hat, var, _ = flux_and_smooth_var_jax(vig_j, msk_j, pred_j, sky_var_j, inv_gain_j)
     r_ap = float(r_p1["stage1_diag"]["r_ap"])

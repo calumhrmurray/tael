@@ -18,6 +18,8 @@ from tael import _runtime
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 if os.environ.get("SP_NGMIX_SERVER") or not _runtime.jax_gpu_visible():
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
+else:
+    _runtime.configure_xla_gpu()
 
 import jax
 import jax.numpy as jnp
@@ -279,7 +281,7 @@ def jax_nonaffine_star_fields(
     if use_chrom:
         chrom_shift = chrom_ctx["shift"] * (np.sum(chrom_ctx["valid"]) >= 20)
 
-    ccd_deriv3_fp_j = jax.vmap(model_basis_derivatives)(L_glob_40[:, 0])
+    ccd_deriv3_fp_j = model_basis_derivatives(L_glob_40[:, 0])
     ccd_deriv3_fp = np.asarray(ccd_deriv3_fp_j)
     use_bf_2d = bool(cfg.use_brighter_fatter and cfg.bf_2d_stage1)
     M_tot = 4 if use_bf_2d else 3
