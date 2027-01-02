@@ -304,7 +304,7 @@ def _get_spatial_prior_eig(
     if key in _SPATIAL_PRIOR_CACHE:
         return _SPATIAL_PRIOR_CACHE[key]
 
-    nodes, weights = np.polynomial.legendre.leggauss(4)
+    nodes, weights = np.polynomial.legendre.leggauss(6)
     u, v = (a.ravel() for a in np.meshgrid(nodes, nodes))
     project = R.ortho_design(u, v) * (np.outer(weights, weights).ravel() / 4.0)[:, None]
     modes = []
@@ -566,6 +566,7 @@ def _fit_mean_psf(
 
 # @sc [decision:star_selection_psf.psf_star_background]
 SKY_MIN_RADIUS = 18.0  # native px: where a star's leftover sky is measured
+_WING_PRIOR_STD = 3e-5  # prior std on outer PSF wing surface brightness per unit flux [1/px]
 
 
 def without_leftover_sky(
@@ -580,36 +581,78 @@ def without_leftover_sky(
     The sky is the star's own: the 3-sigma clipped mean, beyond
     ``SKY_MIN_RADIUS``, of the stamp minus the exposure's mean PSF at the star's
     flux. The mean PSF is fitted within 20 pixels, so that mean also holds the
-    star's own light farther out, which grows with its flux: a straight line in
-    flux over the exposure's fitted stars gives it, and it stays in the stamp.
-    The sky does not depend on how the image's background was made. ``sky`` of the
-    returned exposure holds it, for the held-out stars' own shapes.
+    star's own light farther out, which grows with its flux: a ridge-regularized
+    straight line in flux over the exposure's fitted stars gives it, and it stays
+    in the stamp. The sky does not depend on how the image's background was made.
+    ``sky`` of the returned exposure holds it, for the held-out stars' own shapes.
     """
     pre = _prepare_padded_arrays(exp, cfg)
-    m = _fit_mean_psf(exp, cfg, tr_base, pre=pre)
     N = exp.n_stars
-    model = render_single_stamp_with_mats(m["P0"], m["kx_all"], m["ky_all"])
-    flux, _, _ = flux_and_smooth_var_jax(m["vig_j"], m["msk_j"], model, m["sky_var_j"], m["inv_gain_j"])
-    rest = exp.vignets - np.asarray(flux[:, None, None] * model)[:N]
     x = np.arange(exp.stamp_size) - exp.stamp_size // 2
-    outskirts = exp.masks & (np.hypot(x[None, :], x[:, None]) > SKY_MIN_RADIUS)
-    sky = np.zeros((N, 1, 1))
+    out_r = np.hypot(x[None, :], x[:, None]) > SKY_MIN_RADIUS
+    mask_o = exp.masks[:, out_r]
+    has_out = np.any(mask_o, axis=1)
+
+    # Subtract each star's initial outskirts median before fitting P0 so a large
+    # background pedestal does not leak into the exposure-mean PSF wings.
+    sky0 = np.zeros(N, dtype=np.float64)
+    if np.any(has_out):
+        vig_o = exp.vignets[:, out_r].astype(np.float64)
+        sky0[has_out] = np.nanmedian(np.where(mask_o[has_out], vig_o[has_out], np.nan), axis=1)
+    exp0 = replace(
+        exp,
+        vignets=np.where(exp.masks, exp.vignets - sky0[:, None, None], 0.0).astype(np.float32),
+    )
+    m = _fit_mean_psf(exp0, cfg, tr_base, pre=pre)
+    model = render_single_stamp_with_mats(m["P0"], m["kx_all"], m["ky_all"])
+    flux, _, _ = flux_and_smooth_var_jax(
+        m["vig_j"], m["msk_j"], model, m["sky_var_j"], m["inv_gain_j"]
+    )
+    rest = exp.vignets - np.asarray(flux[:, None, None] * model)[:N]
+    rest_o = rest[:, out_r]
+    sky = np.zeros((N, 1), dtype=np.float64)
+    if np.any(has_out):
+        sky[has_out, 0] = np.nanmedian(
+            np.where(mask_o[has_out], rest_o[has_out], np.nan), axis=1
+        )
+    cnt = np.zeros((N, 1), dtype=np.int64)
     for _ in range(6):
-        k = outskirts & (np.abs(rest - sky) < 3.0 * exp.sky_std[:, None, None])
-        sky = np.sum(rest * k, axis=(1, 2), keepdims=True) / np.maximum(np.sum(k, axis=(1, 2), keepdims=True), 1)
-    level, flux = sky[:, 0, 0], np.asarray(flux)[:N]
-    pool = tr_base & (np.sum(k, axis=(1, 2)) > 0)
+        k = mask_o & (np.abs(rest_o - sky) <= 3.0 * exp.sky_std[:, None])
+        cnt = np.sum(k, axis=1, keepdims=True)
+        sky = np.where(
+            cnt > 0,
+            np.sum(rest_o * k, axis=1, keepdims=True) / np.maximum(cnt, 1),
+            sky,
+        )
+    has_sky = cnt[:, 0] > 0
+    level = np.where(has_sky, sky[:, 0], 0.0)
+    flux_np = np.asarray(flux, dtype=np.float64)[:N]
+    pool = tr_base & has_sky
     wing, use = 0.0, pool
+    sigma_res = None
     for _ in range(6):
         if int(np.sum(use)) < 2:
             wing = 0.0
             break
-        wing, const = np.polyfit(flux[use], level[use], 1)
-        off = np.abs(level - wing * flux - const)
-        use = pool & (off < 4.0 * np.median(off[use]))
-    sky = sky - wing * flux[:, None, None]
+        f_u, l_u = flux_np[use], level[use]
+        f_mean, l_mean = float(np.mean(f_u)), float(np.mean(l_u))
+        df, dl = f_u - f_mean, l_u - l_mean
+        sigma_meas = float(np.median(exp.sky_std[use] / np.sqrt(cnt[use, 0])))
+        sig = sigma_meas if sigma_res is None else max(sigma_meas, sigma_res)
+        lam = max((sig / _WING_PRIOR_STD) ** 2, 1e-12)
+        wing = float(np.dot(df, dl) / (np.dot(df, df) + lam))
+        const = l_mean - wing * f_mean
+        off = np.abs(level - wing * flux_np - const)
+        med_off = float(np.median(off[use]))
+        sigma_res = 1.4826 * med_off
+        use = pool & (off <= max(4.0 * med_off, 1e-12))
+    sky_out = np.where(has_sky, level - wing * flux_np, 0.0)
     out_exp = replace(
-        exp, vignets=np.where(exp.masks, exp.vignets - sky, 0.0).astype(np.float32), sky=sky[:, 0, 0],
+        exp,
+        vignets=np.where(exp.masks, exp.vignets - sky_out[:, None, None], 0.0).astype(
+            np.float32
+        ),
+        sky=sky_out,
     )
     return (out_exp, pre) if _return_pre else out_exp
 
@@ -774,7 +817,7 @@ def fit_2d_bf_stamp_stage1(
     N = exp.n_stars
     N_pad = s1["N_pad"]
     x_bf_all = flux_linear_bf_coord(exp.mag)
-    bf_fit_mask = (exp.mag[tr_idx] > 18.3) & (exp.mag[tr_idx] < 22.3)
+    bf_fit_mask = exp.single[tr_idx] & (exp.mag[tr_idx] > 18.3) & (exp.mag[tr_idx] < 22.3)
     bf_tr_idx = tr_idx[bf_fit_mask]
     if len(bf_tr_idx) < 10:
         return np.zeros((s1["n_mod"], s1["n_mod"]), dtype=np.float64), 0.0
@@ -1031,6 +1074,7 @@ def fit_rung2_nonaffine_exposure(
     star_meta = star_fit.make_kernel_meta(
         kernel=cfg.kernel, p_shape=s2["hyper"]["p_shape"], p_size=s2["hyper"]["p_size"],
         has_reserve=bool(np.any(exp.reserve)), n_stars=len(tr_idx),
+        t_ref=float(st2["T_ref"] * (0.187**2)),
     )
 
     t_tot = time.time() - t0

@@ -247,7 +247,7 @@ def model_basis_derivatives(stamp_model: jnp.ndarray, pad: int = 16) -> jnp.ndar
 
 
 @partial(jax.jit, static_argnums=(1,))
-def jax_adaptive_moments(stamps: jnp.ndarray, n_iter: int = 16):
+def jax_adaptive_moments(stamps: jnp.ndarray, n_iter: int = 32):
     """Pure-JAX vectorized Hirata-Seljak adaptive moments using 1D marginals.
 
     Returns ``(g1, g2, T)`` where ``T = 2 * sigma_HSM^2`` in pixel^2 units and
@@ -366,6 +366,13 @@ def solve_weighted_pixel_image_cg_with_mats(
     rhs_nat = w_v * scales[:, None, None] * res_c
     b = ky_2d.T @ jnp.matmul(rhs_nat, kx_c).reshape(N * n_c, n_mod)
 
+    ky2_2d = (ky_c * ky_c).reshape(N * n_c, n_mod)
+    diag_data = ky2_2d.T @ jnp.matmul(eff_w, kx_c * kx_c).reshape(N * n_c, n_mod)
+    inv_diag = 1.0 / jnp.maximum(
+        diag_data + 20.0 * lam_lap + lam_out * outer_w + 1e-8 * info_scale,
+        1e-30,
+    )
+
     def _matvec(P):
         t1 = (ky_2d @ P).reshape(N, n_c, n_mod)
         fwd = jnp.matmul(t1, kx_cT)
@@ -375,25 +382,27 @@ def solve_weighted_pixel_image_cg_with_mats(
         return adj + lam_lap * biharmonic_edge_bc(P) + lam_out * outer_w * P + 1e-8 * info_scale * P
 
     x0 = jnp.zeros((n_mod, n_mod), dtype=jnp.float64)
-    rs0 = jnp.sum(b * b)
-    tol2 = (1e-6 * 1e-6) * jnp.maximum(rs0, 1e-30)
+    z0 = inv_diag * b
+    rz0 = jnp.sum(b * z0)
+    tol2 = (1e-6 * 1e-6) * jnp.maximum(jnp.sum(b * b), 1e-30)
 
     def _cond(state):
-        i, _, _, _, rs = state
-        return (i < maxiter) & (rs > tol2)
+        i, _, r, _, _, _ = state
+        return (i < maxiter) & (jnp.sum(r * r) > tol2)
 
     def _body(state):
-        i, x, r, p, rs = state
+        i, x, r, z, p, rz = state
         Ap = _matvec(p)
         pAp = jnp.sum(p * Ap)
-        alpha = jnp.where(pAp > 1e-30, rs / jnp.maximum(pAp, 1e-30), 0.0)
+        alpha = jnp.where(pAp > 1e-30, rz / jnp.maximum(pAp, 1e-30), 0.0)
         x_n = x + alpha * p
         r_n = r - alpha * Ap
-        rs_n = jnp.sum(r_n * r_n)
-        beta = jnp.where(rs > 1e-30, rs_n / jnp.maximum(rs, 1e-30), 0.0)
-        return (i + 1, x_n, r_n, r_n + beta * p, rs_n)
+        z_n = inv_diag * r_n
+        rz_n = jnp.sum(r_n * z_n)
+        beta = jnp.where(rz > 1e-30, rz_n / jnp.maximum(rz, 1e-30), 0.0)
+        return (i + 1, x_n, r_n, z_n, z_n + beta * p, rz_n)
 
-    _, P_sol, _, _, _ = jax.lax.while_loop(_cond, _body, (0, x0, b, b, rs0))
+    _, P_sol, _, _, _, _ = jax.lax.while_loop(_cond, _body, (0, x0, b, z0, z0, rz0))
     return P_sol
 
 

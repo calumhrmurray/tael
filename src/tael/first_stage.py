@@ -105,11 +105,11 @@ def refit_exposure(exp, cfg, fold):
     """
     exp.acc = np.ones(exp.n_stars, bool)
     fold = np.where(exp.single, fold, -1)
-    star = star_field.moments(exp.vignets.astype(float), ~exp.masks)
-    star[:, 2] = np.log(star[:, 2])
 
     exp.reserve = np.zeros(exp.n_stars, bool)
     fit = fit_rung2_nonaffine_exposure(exp, cfg)
+    star = star_field.moments(fit["clean_vignets"].astype(float), ~exp.masks)
+    star[:, 2] = np.log(star[:, 2])
     in_fit = fit["train_idx"]
     algebra = star - model_moments(fit["pred_native_fp"])
     P, u = star_fit.rebuild_exposure_precision(*fit["star_fit"])
@@ -121,9 +121,14 @@ def refit_exposure(exp, cfg, fold):
     refit = np.full_like(star, np.nan)
     for k in np.unique(fold[exp.single]):
         exp.reserve = fold == k
-        pred = fit_rung2_nonaffine_exposure(exp, cfg)["pred_native_fp"]
-        refit[exp.reserve] = star[exp.reserve] - model_moments(
-            pred[exp.reserve]
+        fit_k = fit_rung2_nonaffine_exposure(exp, cfg)
+        star_k = star_field.moments(
+            fit_k["clean_vignets"][exp.reserve].astype(float),
+            ~exp.masks[exp.reserve],
+        )
+        star_k[:, 2] = np.log(star_k[:, 2])
+        refit[exp.reserve] = star_k - model_moments(
+            fit_k["pred_native_fp"][exp.reserve]
         )
 
     use = np.zeros(exp.n_stars, bool)
@@ -169,7 +174,8 @@ def combine(files):
         )
         i, j = m[pairs].T
         r = np.linalg.norm(x[i] - x[j], axis=1) / ARCMIN
-        i, j, b = (v[r >= EDGES[0]] for v in (i, j, np.digitize(r, EDGES) - 1))
+        keep = (r >= EDGES[0]) & (r < EDGES[-1])
+        i, j, b = (v[keep] for v in (i, j, np.digitize(r, EDGES) - 1))
         weight = cat["weight"][i] * cat["weight"][j]
         values = [
             products(cat["star"], cat[name], i, j)
