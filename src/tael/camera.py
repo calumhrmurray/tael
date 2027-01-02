@@ -14,6 +14,7 @@ HSC detector centers and orientations are taken directly from the official LSST
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import numpy as np
 
 from tael import psfex_reg as R
@@ -150,10 +151,25 @@ class CameraGeometry:
     fp_poly_rms: float
     ccd_centers_fp: tuple[tuple[float, float], ...]
     ccd_rot90: tuple[int, ...]
+    fp_poly_decay: float = 0.85
 
     @property
     def arcmin_per_pix(self) -> float:
         return self.pixel_scale_arcsec / 60.0
+
+    @property
+    def fp_corner_radius(self) -> float:
+        """Maximum Euclidean distance [pix] from ``(fp_poly_x0, fp_poly_y0)`` to any CCD corner."""
+        r2_max = 0.0
+        for c in range(self.n_ccds):
+            cx, cy = self.ccd_center_fp(c)
+            lx, ly = self.ccd_half_size_fp(c)
+            for sx in (-1.0, 1.0):
+                for sy in (-1.0, 1.0):
+                    dx = (cx + sx * lx) - self.fp_poly_x0
+                    dy = (cy + sy * ly) - self.fp_poly_y0
+                    r2_max = max(r2_max, dx * dx + dy * dy)
+        return float(math.sqrt(r2_max))
 
     def ccd_center_fp(self, ccd: int) -> tuple[float, float]:
         return self.ccd_centers_fp[int(ccd)]
@@ -261,6 +277,37 @@ class CameraGeometry:
                 for i in range(d + 1)
             ]
         )
+
+    def focal_plane_poly_prior(
+        self,
+        fx: np.ndarray,
+        fy: np.ndarray,
+        *,
+        rms: float | None = None,
+    ) -> np.ndarray:
+        """O(2)-invariant degree-damped focal-plane polynomial prior features ``Phi``.
+
+        Normalizes focal-plane coordinates by ``fp_corner_radius`` so every CCD corner
+        lies inside the unit disk ``r <= 1``, weights each degree ``d`` by
+        ``fp_poly_decay**d``, and applies multinomial factors ``sqrt(C(d, i))`` so the
+        induced prior covariance ``K_fp(x, x') = Phi(x) @ Phi(x')^T`` equals
+        ``rms**2 * sum_{d=0}^D (fp_poly_decay**2 * u.u')**d`` — strictly rotationally
+        invariant and bounded at the focal-plane corners (preventing Runge oscillation
+        on sparse or empty edge chips).
+        """
+        decay = float(self.fp_poly_decay)
+        if not (decay > 0.0):
+            raise ValueError(f"fp_poly_decay must be positive, got {decay!r}")
+        amp = float(self.fp_poly_rms if rms is None else rms)
+        r_max = self.fp_corner_radius
+        x = (np.asarray(fx, dtype=np.float64) - self.fp_poly_x0) / r_max
+        y = (np.asarray(fy, dtype=np.float64) - self.fp_poly_y0) / r_max
+        cols = []
+        for d in range(self.fp_poly_degree + 1):
+            w_d = amp * (decay**d)
+            for i in range(d + 1):
+                cols.append((w_d * math.sqrt(math.comb(d, i))) * (x**i) * (y ** (d - i)))
+        return np.column_stack(cols)
 
 
 MEGACAM = CameraGeometry(

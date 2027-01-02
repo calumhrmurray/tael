@@ -195,7 +195,21 @@ def native_psf_stamps(psfs, sampling, offsets=None, lanczos_a=3):
     return stamps
 
 
-def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT):
+def _header_camera(header, ccd=None):
+    """Resolve the :class:`~tael.camera.CameraGeometry` described by a ``.psf`` header."""
+    from tael.camera import HSC, MEGACAM, get_camera
+
+    cam_name = header.get("JPSF_CAM")
+    if cam_name is not None and str(cam_name).strip():
+        return get_camera(str(cam_name))
+    if ccd is not None and int(ccd) >= MEGACAM.n_ccds:
+        return HSC
+    if "POLSCAL2" in header and abs(float(header["POLSCAL2"]) - HSC.ly) < 1.0:
+        return HSC
+    return MEGACAM
+
+
+def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT, camera=None):
     if slot >= len(grids):
         # A fourth component is the brighter-fatter effect's own stamp.
         if grids.shape[1] > 3 or header.get("JPSF_BFT") or header.get("JPSF_BG1"):
@@ -205,10 +219,24 @@ def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT):
             )
         slot -= 2
     grid = np.asarray(grids[slot], dtype=float)
-    return np.tensordot(on_ccd_grid(grid, pos), stamps, axes=(1, 0))
+    if camera is not None:
+        from tael.camera import get_camera
+
+        cam = get_camera(camera) if isinstance(camera, str) else camera
+        vals = on_ccd_grid(grid, pos, camera=cam)
+    elif all(k in header for k in ("POLZERO1", "POLSCAL1", "POLZERO2", "POLSCAL2")):
+        vals = on_ccd_grid(
+            grid,
+            pos,
+            polzero=(float(header["POLZERO1"]), float(header["POLZERO2"])),
+            polscal=(float(header["POLSCAL1"]), float(header["POLSCAL2"])),
+        )
+    else:
+        vals = on_ccd_grid(grid, pos, camera=_header_camera(header))
+    return np.tensordot(vals, stamps, axes=(1, 0))
 
 
-def star_field_stamps(hdu_list, pos, slot=GALAXY_SLOT):
+def star_field_stamps(hdu_list, pos, slot=GALAXY_SLOT, camera=None):
     """Star-field correction to the model stamps at ``pos``, ``(n, n_model,
     n_model)``.
 
@@ -229,6 +257,7 @@ def star_field_stamps(hdu_list, pos, slot=GALAXY_SLOT):
         hdu_list.filename(),
         pos,
         slot=slot,
+        camera=camera,
     )
 
 
@@ -846,6 +875,7 @@ def evaluate_psfex(
     reserve_verdict=False,
     star_field_slot=GALAXY_SLOT,
     chrom_sed=None,
+    camera=None,
     w_log=None,
 ):
     """PSFEx model stamps at CCD positions, or the sentinel of a declining gate.
@@ -904,7 +934,7 @@ def evaluate_psfex(
     PSFs = np.sum(coeffs[:, :, None, None] * PSF_basis[None], axis=1)
     if sf_grids is not None:
         PSFs = PSFs + _eval_star_field(
-            sf_grids, sf_stamps, hdr, dotpsfpath, pos, star_field_slot
+            sf_grids, sf_stamps, hdr, dotpsfpath, pos, star_field_slot, camera=camera
         )
 
     if chrom_sed is not None:
@@ -915,6 +945,7 @@ def evaluate_psfex(
                 f"but PSF lacks active chromaticity (JPSF_CM={hdr.get('JPSF_CM')!r}, "
                 f"has_stamps={sf_stamps is not None})"
             )
+        from tael.camera import get_camera
         from tael.colour_term import (
             evaluate_chromatic_3_from_header,
             focal_plane_arcmin,
@@ -922,7 +953,12 @@ def evaluate_psfex(
 
         b_ln, v_dcr, c_valid = chrom_sed
         ccd_id = _ccd_id_from_path(dotpsfpath)
-        xa_arcmin, ya_arcmin = focal_plane_arcmin(ccd_id, pos)
+        cam = (
+            get_camera(camera)
+            if isinstance(camera, str)
+            else (camera if camera is not None else _header_camera(hdr, ccd=ccd_id))
+        )
+        xa_arcmin, ya_arcmin = focal_plane_arcmin(ccd_id, pos, camera=cam)
         delta3 = evaluate_chromatic_3_from_header(
             hdr, b_ln, v_dcr, c_valid, xa_arcmin, ya_arcmin
         )

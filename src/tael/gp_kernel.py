@@ -142,7 +142,7 @@ def _fit_bf_size_slope(
 def build_geometry_arrays(fx, fy, u_fp, v_fp, ccd, xa, ya, camera: CameraGeometry = MEGACAM) -> dict:
     """Precompute numpy design arrays for focal-plane GP covariance construction."""
     return dict(
-        poly=(camera.focal_plane_poly(fx, fy) * camera.fp_poly_rms).astype(np.float64),
+        poly=camera.focal_plane_poly_prior(fx, fy).astype(np.float64),
         modes=R.ortho_design(u_fp, v_fp).astype(np.float64),
         xy=np.column_stack([xa, ya]).astype(np.float64),
         ccd=np.asarray(ccd, dtype=np.int32),

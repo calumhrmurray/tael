@@ -32,11 +32,9 @@ from tael.chromatic import (
     resolve_exposure_chromatic,
 )
 from tael.colour_term import (
-    GAIA_STAR_COLOUR_TABLE,
     HSC_ADC_RESIDUAL_DCR_FRACTION,
-    HSC_G_BLN_REF,
-    HSC_Z_BLN_REF,
     gaia_star_spectral_moments,
+    get_band_chromatic,
     hsc_chromatic_tensor,
     load_exposure_gaia_colours,
 )
@@ -92,7 +90,20 @@ PRIORS = {"rung2_nonaffine": "none", "stack5": "phys_prior"}
 
 def default_nonaffine_config(chromatic_mode: str = "none") -> Rung2NonAffineConfig:
     """The configuration of ``rung2_nonaffine`` and ``stack5``."""
-    return Rung2NonAffineConfig(chromatic=ChromaticConfig(mode=chromatic_mode))
+    spec = get_band_chromatic("megacam", "r")
+    return Rung2NonAffineConfig(
+        camera=MEGACAM,
+        chromatic=ChromaticConfig(
+            mode=chromatic_mode,
+            phys=spec.tensor,
+            ref_b_ln=spec.ref_b_ln,
+            ref_v_dcr_45=spec.ref_v_dcr_45,
+            fallback_b_ln=spec.fallback_b_ln,
+            fallback_v_dcr_45=spec.fallback_v_dcr_45,
+            camera=spec.camera,
+            band=spec.band,
+        ),
+    )
 
 
 def hsc_nonaffine_config(
@@ -119,15 +130,9 @@ def hsc_nonaffine_config(
     smallest hash of their position (``eb_by_position``), so exchanging 0.5% of
     a visit's stars moves the PSF area by ~2e-4 over the camera, not ~12e-4.
     """
-    b = str(band).strip().lower()
-    if b == "g":
-        ref_b = HSC_G_BLN_REF
-    elif b == "z":
-        ref_b = HSC_Z_BLN_REF
-    else:
-        raise ValueError(f"Unsupported HSC band {band!r}; expected 'g' or 'z'")
+    spec = get_band_chromatic("hsc", band)
     phys = hsc_chromatic_tensor(
-        b,
+        spec.band,
         dcr_size_scale=dcr_size_scale,
         dcr_ellip_scale=dcr_ellip_scale,
         m1_opt_arcsec2=m1_opt_arcsec2,
@@ -138,8 +143,12 @@ def hsc_nonaffine_config(
         chromatic=ChromaticConfig(
             mode=chromatic_mode,
             phys=phys,
-            ref_b_ln=ref_b,
-            ref_v_dcr_45=V_DCR_REF_ARCSEC2,
+            ref_b_ln=spec.ref_b_ln,
+            ref_v_dcr_45=spec.ref_v_dcr_45,
+            fallback_b_ln=spec.fallback_b_ln,
+            fallback_v_dcr_45=spec.fallback_v_dcr_45,
+            camera=spec.camera,
+            band=spec.band,
         ),
         use_brighter_fatter=True,
         bf_2d_stage1=False,
@@ -150,19 +159,20 @@ def hsc_nonaffine_config(
 def _chrom_reference_for_stars(
     chrom_ctx: Optional[dict], chrom_cfg: ChromaticConfig, use_chrom: bool
 ) -> tuple[float, float]:
-    """Return ``(ref_b_ln, ref_v_dcr_45)`` on the 644.20 nm scale for downstream galaxy headers.
+    """Return ``(ref_b_ln, ref_v_dcr_45)`` on the band's spectral scale for downstream headers.
 
     When >= 20 stars carry colours, star chromaticity is subtracted during fitting so
-    the stored PSF sits at ``(chrom_cfg.ref_b_ln, chrom_cfg.ref_v_dcr_45)`` (default
-    ``LAM_REF_NM = 644.20 nm``). When fewer than 20 stars carry colours, Stage 2 leaves
-    star chromaticity unsubtracted and records the mean UNIONS PSF star so galaxies
-    matching the mean star receive exact zero chromatic shift.
+    the stored PSF sits at ``(chrom_cfg.ref_b_ln, chrom_cfg.ref_v_dcr_45)``. When
+    fewer than 20 stars carry colours, Stage 2 leaves star chromaticity unsubtracted
+    and records the camera/band fallback mean PSF star ``(chrom_cfg.fallback_b_ln,
+    chrom_cfg.fallback_v_dcr_45)`` so galaxies matching the mean star receive exact
+    zero chromatic shift.
     """
     if not use_chrom or chrom_ctx is None:
-        return 0.0, V_DCR_REF_ARCSEC2
+        return float(chrom_cfg.ref_b_ln), float(chrom_cfg.ref_v_dcr_45)
     if int(np.sum(chrom_ctx["valid"])) >= 20:
         return float(chrom_cfg.ref_b_ln), float(chrom_cfg.ref_v_dcr_45)
-    return REF_BLN_MEAN_PSF_STAR, REF_VDCR_MEAN_PSF_STAR
+    return float(chrom_cfg.fallback_b_ln), float(chrom_cfg.fallback_v_dcr_45)
 
 
 def _evaluated_slots(which: int, single_pass: bool, use_brighter_fatter: bool) -> list:
@@ -213,6 +223,11 @@ def _build_ccd_meta(
         n_chrom_valid = int(np.sum(chrom_ctx["valid"]))
         meta.update(
             chrom_mode=str(chrom_cfg.mode),
+            chrom_band=str(chrom_cfg.band),
+            dcr_size_scale=float(chrom_cfg.phys.c_dcr_size),
+            dcr_ellip_scale=float(chrom_cfg.phys.c_dcr_ellip),
+            m1_opt_arcsec2=float(chrom_cfg.phys.M1_opt_arcsec2),
+            m2_opt_arcsec2=float(chrom_cfg.phys.M2_opt_arcsec2),
             n_chrom_valid=n_chrom_valid,
             star_colour_table="none" if n_chrom_valid < 20 else str(star_colour_table or "attached"),
             tan2_z=float(chrom_ctx["tan2_z"]),
@@ -412,6 +427,7 @@ def jax_nonaffine_star_fields(
                 has_reserve=has_reserve,
                 n_stars=len(tr_idx),
                 t_ref=float(T_ref * (cam.pixel_scale_arcsec**2)),
+                camera=cam.name,
             )
             for c in node_ccds:
                 sel_c = exp.ccd[tr_idx] == c
@@ -561,6 +577,16 @@ def _write_jpsf_headers(hdr, m: dict) -> None:
     hdr["JPSF_ST"] = (round(m["sig_t"], 6), "JAX pixel PSF median posterior sigma(ln T)")
     if "chrom_mode" in m:
         hdr["JPSF_CM"] = (m["chrom_mode"], "JAX pixel PSF chromatic mode")
+        if "chrom_band" in m:
+            hdr["JPSF_BND"] = (str(m["chrom_band"]), "Photometric band of chromatic model")
+        if "dcr_size_scale" in m:
+            hdr["JPSF_DCS"] = (round(float(m["dcr_size_scale"]), 6), "Chromatic DCR size scale")
+        if "dcr_ellip_scale" in m:
+            hdr["JPSF_DCE"] = (round(float(m["dcr_ellip_scale"]), 6), "Chromatic DCR ellipticity scale")
+        if "m1_opt_arcsec2" in m:
+            hdr["JPSF_M1O"] = (round(float(m["m1_opt_arcsec2"]), 6), "Optical chromatic M1 [arcsec^2]")
+        if "m2_opt_arcsec2" in m:
+            hdr["JPSF_M2O"] = (round(float(m["m2_opt_arcsec2"]), 6), "Optical chromatic M2 [arcsec^2]")
         if "n_chrom_valid" in m:
             hdr["JPSF_NCV"] = (int(m["n_chrom_valid"]), "Training stars with valid colour")
         if "star_colour_table" in m:
@@ -587,6 +613,8 @@ def write_jax_star_field(hdul, entry: dict) -> None:
         hdul.append(fits.ImageHDU(entry["star_sky"].astype(np.float64), name=sf_fit.STAR_SKY_HDU))
     if entry.get("star_fit") is not None and entry.get("star_fit_meta") is not None:
         sf_fit.write_star_fit(hdul, entry["star_fit"], entry["star_fit_meta"], entry["ccd"])
+    if entry.get("camera"):
+        hdul[1].header["JPSF_CAM"] = (str(entry["camera"]).strip().lower(), "Camera geometry")
     _write_jpsf_headers(hdul[1].header, entry.get("meta", {}))
 
 
@@ -724,10 +752,13 @@ def fit_and_write_nonaffine_exposure(
         star_colour_table = ""
         if cfg.chromatic.mode != "none" and gaia_cat:
             bp_rp = load_exposure_gaia_colours(gaia_cat, exp.ra, exp.dec)
-            b_ln, v_dcr, valid = gaia_star_spectral_moments(bp_rp, mag_r=exp.mag)
+            spec = get_band_chromatic(cfg.chromatic.camera, cfg.chromatic.band)
+            b_ln, v_dcr, valid = gaia_star_spectral_moments(
+                bp_rp, mag_r=exp.mag, camera=spec.camera, band=spec.band
+            )
             if np.any(valid):
                 exp.b_ln, exp.v_dcr_45, exp.chrom_valid = b_ln, v_dcr, valid
-                star_colour_table = GAIA_STAR_COLOUR_TABLE
+                star_colour_table = spec.star_colour_table
 
         with jax.default_device(dev):
             entries = jax_nonaffine_star_fields(exp, cfg, star_colour_table)
