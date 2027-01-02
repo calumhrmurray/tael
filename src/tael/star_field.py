@@ -71,7 +71,25 @@ def on_ccd_grid(grid, pos):
     ``(k, ny, nx)`` whose nodes span the CCD edge to edge."""
     u, v = reg.ccd_coordinates(np.asarray(pos, dtype=float))
     ny, nx = grid.shape[1:]
-    at = [(v + 1) / 2 * (ny - 1), (u + 1) / 2 * (nx - 1)]
-    return np.column_stack(
-        [map_coordinates(g, at, order=1, mode="nearest") for g in grid]
+    r = np.clip((v + 1.0) * 0.5 * (ny - 1), 0.0, max(ny - 1, 0))
+    c = np.clip((u + 1.0) * 0.5 * (nx - 1), 0.0, max(nx - 1, 0))
+    r_fin = np.isfinite(r)
+    c_fin = np.isfinite(c)
+    r0 = np.where(r_fin, np.minimum(np.floor(np.where(r_fin, r, 0.0)).astype(np.intp), max(ny - 2, 0)), 0)
+    c0 = np.where(c_fin, np.minimum(np.floor(np.where(c_fin, c, 0.0)).astype(np.intp), max(nx - 2, 0)), 0)
+    r1 = np.minimum(r0 + 1, ny - 1)
+    c1 = np.minimum(c0 + 1, nx - 1)
+    fr = r - r0
+    fc = c - c0
+    w00 = (1.0 - fr) * (1.0 - fc)
+    w01 = (1.0 - fr) * fc
+    w10 = fr * (1.0 - fc)
+    w11 = fr * fc
+    g = np.asarray(grid, dtype=np.float64)
+    vals = (
+        g[:, r0, c0] * w00
+        + g[:, r0, c1] * w01
+        + g[:, r1, c0] * w10
+        + g[:, r1, c1] * w11
     )
+    return vals.T.copy()

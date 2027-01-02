@@ -7,9 +7,9 @@ import os
 
 import numpy as np
 from astropy.io import fits
-from numba import njit
 from scipy.spatial import cKDTree
 
+from tael import _runtime
 from tael.psfex_reg import _ccd_id_from_path
 from tael.star_field import on_ccd_grid
 from tael.star_fit import STAR_SKY_HDU
@@ -76,45 +76,23 @@ def _resample_matrix(n_model, n_native, sampling, offset, a=3):
     return np.where(s > 0.5, weights / np.maximum(s, 0.5), weights)
 
 
-@njit(cache=True)
-def _lanczos_matrices_nb(offsets_1d, n_native, n_model, sampling, a):
-    """Separable Lanczos-a resampling matrices ``(N, n_native, n_model)`` evaluating
-    only the active ``|x| < a`` support around each output pixel."""
-    n_stamps = offsets_1d.shape[0]
-    out = np.zeros((n_stamps, n_native, n_model), dtype=np.float64)
-    inv_samp = 1.0 / sampling
-    half_m = n_model // 2
-    half_n = n_native // 2
-    inv_a = 1.0 / a
-    pi = math.pi
-    for k in range(n_stamps):
-        off = offsets_1d[k]
-        for j in range(n_native):
-            pos = half_m + (j - half_n - off) * inv_samp
-            m0 = int(math.floor(pos - a)) + 1
-            if m0 < 0:
-                m0 = 0
-            m1 = int(math.ceil(pos + a))
-            if m1 > n_model:
-                m1 = n_model
-            s = 0.0
-            for m in range(m0, m1):
-                x = pos - m
-                ax = abs(x)
-                if ax < a:
-                    if ax < 1e-12:
-                        w = 1.0
-                    else:
-                        px = pi * x
-                        pxa = px * inv_a
-                        w = (math.sin(px) / px) * (math.sin(pxa) / pxa)
-                    out[k, j, m] = w
-                    s += w
-            if s > 0.5:
-                inv_s = 1.0 / s
-                for m in range(m0, m1):
-                    out[k, j, m] *= inv_s
-    return out
+def _resample_matrices_1d_batch(n_model, n_native, sampling, off_1d, a=3):
+    """Build ``(N, n_native, n_model)`` Lanczos-a matrices evaluating ``sinc`` only on active taps."""
+    N = len(off_1d)
+    bw = min(2 * a, n_model)
+    max_m0 = max(n_model - bw, 0)
+    j_rel = np.arange(n_native, dtype=np.float64) - (n_native // 2)
+    taps = np.arange(bw, dtype=np.int32)
+    pos = (n_model // 2) + (j_rel[None, :] - off_1d[:, None]) / sampling
+    m0 = np.clip(np.floor(pos - a).astype(np.int32) + 1, 0, max_m0)
+    cols = m0[:, :, None] + taps[None, None, :]
+    x = pos[:, :, None] - cols
+    w = np.where(np.abs(x) < a, np.sinc(x) * np.sinc(x / a), 0.0)
+    s = np.sum(w, axis=2, keepdims=True)
+    w = np.where(s > 0.5, w / np.maximum(s, 0.5), w)
+    K = np.zeros((N, n_native, n_model), dtype=np.float64)
+    np.put_along_axis(K, cols, w, axis=2)
+    return K
 
 
 def native_psf_stamps(psfs, sampling, offsets=None, lanczos_a=3):
@@ -170,32 +148,37 @@ def native_psf_stamps(psfs, sampling, offsets=None, lanczos_a=3):
     n_stamps = len(psfs)
     if n_stamps == 0:
         return np.empty((0, n_native, n_native), dtype=float)
-    if offsets is None:
-        kx = _resample_matrix(n_model, n_native, sampling, 0.0, a=lanczos_a)
-        # Same centred resampling kernel for every stamp in the batch.
-        return np.matmul(np.matmul(kx, psfs), kx.T)
+    psfs_c = np.ascontiguousarray(psfs, dtype=np.float64)
+    stamps = np.empty((n_stamps, n_native, n_native), dtype=np.float64)
+    chunk = 256
+    ranges = [(s0, min(s0 + chunk, n_stamps)) for s0 in range(0, n_stamps, chunk)]
 
-    offsets = np.ascontiguousarray(offsets, dtype=np.float64)
-    stamps = np.empty((n_stamps, n_native, n_native), dtype=float)
-    chunk = 512
-    for start in range(0, n_stamps, chunk):
-        stop = min(start + chunk, n_stamps)
-        kx = _lanczos_matrices_nb(
-            np.ascontiguousarray(offsets[start:stop, 0]),
-            n_native, n_model, float(sampling), int(lanczos_a),
-        )
-        ky = _lanczos_matrices_nb(
-            np.ascontiguousarray(offsets[start:stop, 1]),
-            n_native, n_model, float(sampling), int(lanczos_a),
-        )
-        stamps[start:stop] = np.matmul(
-            np.matmul(ky, psfs[start:stop]),
-            np.swapaxes(kx, -1, -2),
-        )
+    if offsets is None:
+        k0 = _resample_matrix(n_model, n_native, float(sampling), 0.0, a=int(lanczos_a))
+        k0T = np.ascontiguousarray(k0.T)
+
+        def _do_centered(rng):
+            s0, s1 = rng
+            stamps[s0:s1] = np.matmul(np.matmul(k0, psfs_c[s0:s1]), k0T)
+
+        _runtime.map_threads(_do_centered, ranges)
+        return stamps
+
+    offsets_c = np.ascontiguousarray(offsets, dtype=np.float64)
+    samp_f = float(sampling)
+    a_i = int(lanczos_a)
+
+    def _do_offset(rng):
+        s0, s1 = rng
+        kx = _resample_matrices_1d_batch(n_model, n_native, samp_f, offsets_c[s0:s1, 0], a=a_i)
+        ky = _resample_matrices_1d_batch(n_model, n_native, samp_f, offsets_c[s0:s1, 1], a=a_i)
+        stamps[s0:s1] = np.matmul(np.matmul(ky, psfs_c[s0:s1]), kx.swapaxes(-1, -2))
+
+    _runtime.map_threads(_do_offset, ranges)
     return stamps
 
 
-def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT):
+def _select_star_field_slot(grids, header, filename, slot):
     if slot >= len(grids):
         # A fourth component is the brighter-fatter effect's own stamp.
         if grids.shape[1] > 3 or header.get("JPSF_BFT") or header.get("JPSF_BG1"):
@@ -204,8 +187,14 @@ def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT):
                 f"slot {slot}, only {len(grids)} slots"
             )
         slot -= 2
-    grid = np.asarray(grids[slot], dtype=float)
-    return np.tensordot(on_ccd_grid(grid, pos), stamps, axes=(1, 0))
+    return grids[slot]
+
+
+def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT):
+    grid = np.asarray(_select_star_field_slot(grids, header, filename, slot), dtype=float)
+    w = on_ccd_grid(grid, pos)
+    n_m, ny, nx = stamps.shape
+    return (w @ stamps.reshape(n_m, ny * nx)).reshape(len(pos), ny, nx)
 
 
 def star_field_stamps(hdu_list, pos, slot=GALAXY_SLOT):
@@ -362,7 +351,7 @@ def compute_psf_shapes_batch(
     """HSM adaptive + vectorized fourth moments for a batch of PSF stamps."""
     if import_fail:
         raise ImportError("Galsim is required to get shapes information")
-    stamps = np.asarray(stamps, dtype=float)
+    stamps = np.ascontiguousarray(stamps, dtype=np.float64)
     n_obj = len(stamps)
     if n_obj == 0:
         empty = np.empty((0, len(_HSM_ROW)), dtype=float)
@@ -375,9 +364,9 @@ def compute_psf_shapes_batch(
             )
         return empty
 
-    badpix_arr = None if badpix is None else np.asarray(badpix, dtype=bool)
+    badpix_arr = None if badpix is None else np.ascontiguousarray(badpix, dtype=bool)
     psf_moms = []
-    for i, psf in enumerate(stamps):
+    for i in range(n_obj):
         mask = (
             None
             if badpix_arr is None
@@ -385,23 +374,20 @@ def compute_psf_shapes_batch(
         )
         if wcs_list is not None:
             m = hsm.FindAdaptiveMom(
-                Image(np.ascontiguousarray(psf), wcs=wcs_list[i]),
+                Image(stamps[i], wcs=wcs_list[i]),
                 badpix=mask,
                 strict=False,
                 use_sky_coords=True,
             )
         else:
             m = hsm.FindAdaptiveMom(
-                Image(np.ascontiguousarray(psf)), badpix=mask, strict=False
+                Image(stamps[i]), badpix=mask, strict=False
             )
         psf_moms.append(m)
 
     ny, nx = stamps.shape[1], stamps.shape[2]
-    y_grid, x_grid = _cached_mgrid_1based(ny, nx)
     x0 = 0.5 * (nx + 1)
     y0 = 0.5 * (ny + 1)
-    dx_grid = x_grid - x0
-    dy_grid = y_grid - y0
 
     out = np.zeros((n_obj, len(_HSM_ROW)), dtype=float)
     cx_off = np.full(n_obj, np.nan, dtype=float)
@@ -427,66 +413,66 @@ def compute_psf_shapes_batch(
         return out
 
     valid_arr = np.asarray(valid_idx, dtype=np.int64)
+    n_val = len(valid_arr)
+    m_sub = [psf_moms[i] for i in valid_idx]
+    e1 = np.fromiter((m.observed_shape.e1 for m in m_sub), np.float64, n_val)
+    e2 = np.fromiter((m.observed_shape.e2 for m in m_sub), np.float64, n_val)
+    sigma4 = np.fromiter((m.moments_sigma for m in m_sub), np.float64, n_val) ** 4
+    cx = np.fromiter((m.moments_centroid.x for m in m_sub), np.float64, n_val)
+    cy = np.fromiter((m.moments_centroid.y for m in m_sub), np.float64, n_val)
+
+    c = (1.0 + e1) / (1.0 - e1)
+    m11 = np.sqrt(sigma4 / (c - 0.25 * e2 * e2 * (1.0 + c) ** 2))
+    m00 = c * m11
+    m01 = 0.5 * e2 * (m00 + m11)
+
+    det = m00 * m11 - m01 * m01
+    inv_a = m11 / det
+    inv_d = m00 / det
+    inv_b = -m01 / det
+    s = np.sqrt(1.0 / det)
+    norm_s = np.sqrt(inv_a + inv_d + 2.0 * s)
+    s00 = (inv_a + s) / norm_s
+    s01 = inv_b / norm_s
+    s11 = (inv_d + s) / norm_s
+
+    y_grid, x_grid = _cached_mgrid_1based(ny, nx)
+    dx_pix = x_grid - x0
+    dy_pix = y_grid - y0
+    jacs = (
+        np.ascontiguousarray([wcs_list[i].jacobian().getMatrix() for i in valid_idx], dtype=np.float64)
+        if wcs_list is not None
+        else None
+    )
+    m4_1 = np.empty(n_val, dtype=np.float64)
+    m4_2 = np.empty(n_val, dtype=np.float64)
     chunk = 256
-    for start in range(0, len(valid_arr), chunk):
-        idx_sub = valid_arr[start : start + chunk]
-        m_sub = [psf_moms[i] for i in idx_sub]
-        e1 = np.fromiter((m.observed_shape.e1 for m in m_sub), float, len(m_sub))
-        e2 = np.fromiter((m.observed_shape.e2 for m in m_sub), float, len(m_sub))
-        sigma4 = np.fromiter((m.moments_sigma for m in m_sub), float, len(m_sub)) ** 4
-        cx = np.fromiter((m.moments_centroid.x for m in m_sub), float, len(m_sub))
-        cy = np.fromiter((m.moments_centroid.y for m in m_sub), float, len(m_sub))
+    ranges = [(k0, min(k0 + chunk, n_val)) for k0 in range(0, n_val, chunk)]
 
-        c = (1.0 + e1) / (1.0 - e1)
-        m11 = np.sqrt(sigma4 / (c - 0.25 * e2 * e2 * (1.0 + c) ** 2))
-        m00 = c * m11
-        m01 = 0.5 * e2 * (m00 + m11)
-
-        det = m00 * m11 - m01 * m01
-        inv_a = m11 / det
-        inv_d = m00 / det
-        inv_b = -m01 / det
-        s = np.sqrt(1.0 / det)
-        norm_s = np.sqrt(inv_a + inv_d + 2.0 * s)
-        s00 = (inv_a + s) / norm_s
-        s01 = inv_b / norm_s
-        s11 = (inv_d + s) / norm_s
-
-        if wcs_list is not None:
-            jacs = np.array(
-                [wcs_list[i].jacobian().getMatrix() for i in idx_sub],
-                dtype=float,
-            )
-            u = (
-                jacs[:, 0, 0, None, None] * dx_grid[None]
-                + jacs[:, 0, 1, None, None] * dy_grid[None]
-                - cx[:, None, None]
-            )
-            v = (
-                jacs[:, 1, 0, None, None] * dx_grid[None]
-                + jacs[:, 1, 1, None, None] * dy_grid[None]
-                - cy[:, None, None]
-            )
+    def _m4_chunk(rng):
+        k0, k1 = rng
+        idx_b = valid_arr[k0:k1]
+        if jacs is not None:
+            jb = jacs[k0:k1]
+            u = jb[:, 0, 0, None, None] * dx_pix + jb[:, 0, 1, None, None] * dy_pix - cx[k0:k1, None, None]
+            v = jb[:, 1, 0, None, None] * dx_pix + jb[:, 1, 1, None, None] * dy_pix - cy[k0:k1, None, None]
         else:
-            u = x_grid[None] - cx[:, None, None]
-            v = y_grid[None] - cy[:, None, None]
-
-        std_x = s00[:, None, None] * u + s01[:, None, None] * v
-        std_y = s01[:, None, None] * u + s11[:, None, None] * v
-        sx2 = std_x * std_x
-        sy2 = std_y * std_y
-        iw = np.exp(-0.5 * (sx2 + sy2)) * stamps[idx_sub]
+            u = x_grid[None] - cx[k0:k1, None, None]
+            v = y_grid[None] - cy[k0:k1, None, None]
+        sx = s00[k0:k1, None, None] * u + s01[k0:k1, None, None] * v
+        sy = s01[k0:k1, None, None] * u + s11[k0:k1, None, None] * v
+        sx2 = sx * sx
+        sy2 = sy * sy
+        iw = np.exp(-0.5 * np.minimum(sx2 + sy2, 120.0)) * stamps[idx_b]
         if badpix_arr is not None:
-            iw = np.where(badpix_arr[idx_sub], 0.0, iw)
-        iw_norm = np.sum(iw, axis=(1, 2))
-        m40_m04 = np.sum(iw * (sx2 * sx2 - sy2 * sy2), axis=(1, 2)) / iw_norm
-        m13_m31 = (
-            2.0
-            * np.sum(iw * (std_x * std_y * (sy2 + sx2)), axis=(1, 2))
-            / iw_norm
-        )
-        out[idx_sub, 4] = m40_m04
-        out[idx_sub, 5] = m13_m31
+            iw = np.where(badpix_arr[idx_b], 0.0, iw)
+        norm = np.sum(iw, axis=(1, 2))
+        m4_1[k0:k1] = np.sum(iw * (sx2 * sx2 - sy2 * sy2), axis=(1, 2)) / norm
+        m4_2[k0:k1] = 2.0 * np.sum(iw * (sx * sy * (sx2 + sy2)), axis=(1, 2)) / norm
+
+    _runtime.map_threads(_m4_chunk, ranges)
+    out[valid_arr, 4] = m4_1
+    out[valid_arr, 5] = m4_2
     if return_details:
         return out, cx_off, cy_off, statuses
     return out
@@ -821,19 +807,37 @@ def _load_psfex_cached(dotpsfpath, mtime_ns, size):
         hdu = hdu_list[1]
         hdr = hdu.header.copy()
         basis = (
-            np.array(hdu.data)[0][0].copy()
+            np.ascontiguousarray(hdu.data[0][0], dtype=np.float64)
             if hdu.data is not None and len(hdu.data) > 0
             else None
         )
         sf_grids = (
-            np.array(hdu_list["STAR_FIELD"].data, copy=True)
+            np.ascontiguousarray(hdu_list["STAR_FIELD"].data, dtype=np.float64)
             if "STAR_FIELD" in hdu_list else None
         )
         sf_stamps = (
-            np.asarray(hdu_list["STAR_FIELD_STAMPS"].data, dtype=np.float64).copy()
+            np.ascontiguousarray(hdu_list["STAR_FIELD_STAMPS"].data, dtype=np.float64)
             if "STAR_FIELD_STAMPS" in hdu_list else None
         )
     return hdr, basis, sf_grids, sf_stamps
+
+
+_DEG2_EXPO = np.array([[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [0, 2]])
+
+
+def _poly_coeffs(context, expo):
+    if expo.shape == (6, 2) and np.array_equal(expo, _DEG2_EXPO):
+        x = context[:, 0]
+        y = context[:, 1]
+        out = np.empty((len(x), 6), dtype=np.float64)
+        out[:, 0] = 1.0
+        out[:, 1] = x
+        out[:, 2] = x * x
+        out[:, 3] = y
+        out[:, 4] = x * y
+        out[:, 5] = y * y
+        return out
+    return np.prod(context[:, None, :] ** expo[None], axis=2)
 
 
 def evaluate_psfex(
@@ -889,23 +893,26 @@ def evaluate_psfex(
             PSFs, sampling, offsets, lanczos_a=lanczos_a
         )
 
-    context = np.column_stack(
-        [
-            (pos[:, idx] - hdr[f"POLZERO{idx + 1}"]) / hdr[f"POLSCAL{idx + 1}"]
-            for idx in range(2)
-        ]
-    )
+    pos_arr = np.asarray(pos, dtype=np.float64)
+    n_pos = len(pos_arr)
+    n_mod_y, n_mod_x = PSF_basis.shape[-2], PSF_basis.shape[-1]
+    if n_pos == 0:
+        n_native = n_mod_x if (sampling == 1 and offsets is None) else (int(n_mod_x * sampling) | 1)
+        return np.empty((0, n_native, n_native), dtype=np.float64)
+
+    context = np.empty((n_pos, 2), dtype=np.float64)
+    context[:, 0] = (pos_arr[:, 0] - hdr["POLZERO1"]) / hdr["POLSCAL1"]
+    context[:, 1] = (pos_arr[:, 1] - hdr["POLZERO2"]) / hdr["POLSCAL2"]
     expo = psfex_monomials(
         [hdr.get(f"POLGRP{idx + 1}", 1) for idx in range(2)], degs
     )
-    coeffs = np.prod(context[:, None, :] ** expo[None], axis=2)
+    coeffs = _poly_coeffs(context, expo)
 
-    # compute interpolated PSF
-    PSFs = np.sum(coeffs[:, :, None, None] * PSF_basis[None], axis=1)
+    # Combine polynomial, star-field, and chromatic weights before a single BLAS GEMM.
+    sf_weights = None
     if sf_grids is not None:
-        PSFs = PSFs + _eval_star_field(
-            sf_grids, sf_stamps, hdr, dotpsfpath, pos, star_field_slot
-        )
+        grid = _select_star_field_slot(sf_grids, hdr, dotpsfpath, star_field_slot)
+        sf_weights = on_ccd_grid(grid, pos_arr)
 
     if chrom_sed is not None:
         chrom_mode = str(hdr.get("JPSF_CM", "none")).strip().lower()
@@ -922,13 +929,45 @@ def evaluate_psfex(
 
         b_ln, v_dcr, c_valid = chrom_sed
         ccd_id = _ccd_id_from_path(dotpsfpath)
-        xa_arcmin, ya_arcmin = focal_plane_arcmin(ccd_id, pos)
+        xa_arcmin, ya_arcmin = focal_plane_arcmin(ccd_id, pos_arr)
         delta3 = evaluate_chromatic_3_from_header(
             hdr, b_ln, v_dcr, c_valid, xa_arcmin, ya_arcmin
         )
-        PSFs = PSFs + np.einsum("ni,ijk->njk", delta3, sf_stamps[:3])
+        if sf_weights is not None:
+            sf_weights[:, :3] += delta3
+        else:
+            sf_weights = delta3
+            sf_stamps = sf_stamps[:3]
 
-    return native_psf_stamps(PSFs, sampling, offsets, lanczos_a=lanczos_a)
+    n_b = PSF_basis.shape[0]
+    if sf_weights is not None:
+        all_weights = np.concatenate((coeffs, sf_weights), axis=1)
+        all_basis = np.concatenate(
+            (PSF_basis.reshape(n_b, n_mod_y * n_mod_x), sf_stamps.reshape(sf_weights.shape[1], n_mod_y * n_mod_x)),
+            axis=0,
+        )
+    else:
+        all_weights = coeffs
+        all_basis = PSF_basis.reshape(n_b, n_mod_y * n_mod_x)
+
+    if sampling == 1 and offsets is None:
+        return (all_weights @ all_basis).reshape(n_pos, n_mod_y, n_mod_x)
+
+    # Chunk the model-stamp GEMM + banded Lanczos resampling to keep peak RAM modest.
+    if n_pos <= 1024:
+        PSFs = (all_weights @ all_basis).reshape(n_pos, n_mod_y, n_mod_x)
+        return native_psf_stamps(PSFs, sampling, offsets, lanczos_a=lanczos_a)
+
+    n_native = int(n_mod_x * sampling) | 1
+    out = np.empty((n_pos, n_native, n_native), dtype=np.float64)
+    offsets_c = None if offsets is None else np.ascontiguousarray(offsets, dtype=np.float64)
+    chunk = 1024
+    for start in range(0, n_pos, chunk):
+        stop = min(start + chunk, n_pos)
+        psfs_chunk = (all_weights[start:stop] @ all_basis).reshape(stop - start, n_mod_y, n_mod_x)
+        off_chunk = None if offsets_c is None else offsets_c[start:stop]
+        out[start:stop] = native_psf_stamps(psfs_chunk, sampling, off_chunk, lanczos_a=lanczos_a)
+    return out
 
 
 def evaluate_galaxy_psf(
