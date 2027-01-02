@@ -234,12 +234,7 @@ def read_star_fit_exposure(
     if meta is None:
         raise ValueError("No STAR_FIT HDU found in the supplied .psf sources")
     chunks.sort(key=lambda item: item[0])
-    stars = (
-        np.concatenate([b for _, b in chunks])
-        if chunks
-        else np.empty(0, dtype=EXPOSURE_STAR_FIT_DTYPE)
-    )
-    return stars, meta
+    return np.concatenate([b for _, b in chunks]), meta
 
 
 def _aniso_distance_np(

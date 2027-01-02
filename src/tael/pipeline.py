@@ -403,7 +403,7 @@ def jax_nonaffine_star_fields(
                 jnp.asarray(d3_star_pad), s1["kx_all"], s1["ky_all"],
             )
             bf_2d_ortho, x_bar = fit_2d_bf_stamp_stage1(
-                exp, s1, pred_star_pad, f_hat, var, f_np, tr_idx, s2["rob_w_tr"], cfg
+                exp, s1, pred_star_pad, f_hat, var, f_np, tr_idx, s2["rob_w_tr"]
             )
             for c in node_ccds:
                 grids[c][:, 3, :, :] = -x_bar

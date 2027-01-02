@@ -19,9 +19,6 @@ The science guarantee is **frame invariance**: because the whitening and the
 grid are built in the world frame (see ``_fourth_moments``), one sky object
 rendered onto two differently oriented pixel grids gives the same fourth
 moments. That is the key test below.
-
-The WCS construction mirrors ``test_hsm_sky_coords.py``: a CD-matrix-like local
-Jacobian with a realistic scale, rotation and small shear.
 """
 
 import galsim

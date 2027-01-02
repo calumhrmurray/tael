@@ -32,7 +32,7 @@ Stage 2 (Unified Fisher-Optimal Cross-CCD GP + Brighter-Fatter + Chromatic):
 """
 
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
 import os
 import time
 from typing import Optional
@@ -160,14 +160,10 @@ def _ellipticity_part_jax(x: jnp.ndarray) -> jnp.ndarray:
     return 0.25 * (x - r1 + r2 - r3)
 
 
-_Q_DFT_CACHE = {}
-
-
+@cache
 def _get_real_dft(n_v: int):
-    if n_v not in _Q_DFT_CACHE:
-        Q, freq, par = centered_real_dft_matrix(n_v)
-        _Q_DFT_CACHE[n_v] = (jnp.asarray(Q), freq, jnp.asarray(par))
-    return _Q_DFT_CACHE[n_v]
+    Q, freq, par = centered_real_dft_matrix(n_v)
+    return jnp.asarray(Q), freq, jnp.asarray(par)
 
 
 @partial(jax.jit, static_argnums=(1, 2, 3, 4))
@@ -296,19 +292,13 @@ def _solve_joint_40ccd_pcg(
     return u_sol * W_env[None, None, :, :], u_sol, rel_res
 
 
-_SPATIAL_PRIOR_CACHE = {}
-
-
+@cache
 def _get_spatial_prior_eig(
     ccd_rms_shape: tuple,
     ccd_rms_size: tuple,
     fp_poly_rms: float,
 ):
     """Precompute and cache eigendecompositions of the 240x240 spatial priors."""
-    key = (tuple(ccd_rms_shape), tuple(ccd_rms_size), float(fp_poly_rms))
-    if key in _SPATIAL_PRIOR_CACHE:
-        return _SPATIAL_PRIOR_CACHE[key]
-
     nodes, weights = np.polynomial.legendre.leggauss(4)
     u, v = (a.ravel() for a in np.meshgrid(nodes, nodes))
     project = R.ortho_design(u, v) * (np.outer(weights, weights).ravel() / 4.0)[:, None]
@@ -331,9 +321,7 @@ def _get_spatial_prior_eig(
             jnp.asarray(1.0 / np.maximum(w, 1e-12), dtype=jnp.float64),
         )
 
-    out = (*_eig(ccd_rms_shape), *_eig(ccd_rms_size))
-    _SPATIAL_PRIOR_CACHE[key] = out
-    return out
+    return (*_eig(ccd_rms_shape), *_eig(ccd_rms_size))
 
 
 def _radial_smooth_envelope(img2d: np.ndarray, sampling: float, floor_rel: float) -> np.ndarray:
@@ -761,7 +749,6 @@ def fit_2d_bf_stamp_stage1(
     f_np: np.ndarray,
     tr_idx: np.ndarray,
     rob_w_tr: np.ndarray,
-    cfg: Rung2NonAffineConfig,
 ) -> tuple[np.ndarray, float]:
     """Fit the FWL-centered 2D pixel brighter-fatter residual stamp orthogonal to base 6.
 
@@ -999,12 +986,11 @@ def fit_rung2_nonaffine_exposure(
                 jnp.asarray(d3_star_pad), s1["kx_all"], s1["ky_all"],
             )
         bf_2d_ortho, x_bar = fit_2d_bf_stamp_stage1(
-            exp, s1, pred_star_pad, st2["f_hat"], st2["var"], st2["f_np"], tr_idx, rob_w_tr, cfg
+            exp, s1, pred_star_pad, st2["f_hat"], st2["var"], st2["f_np"], tr_idx, rob_w_tr
         )
         bf_nat_fp = np.asarray(
             render_single_stamp_with_mats(jnp.asarray(bf_2d_ortho), s1["kx_all"], s1["ky_all"])
         )[:N]
-        x_eval = x_bf_all if cfg.eval_bf_at_star_flux else np.full_like(x_bf_all, BF_X_FAINT)
         pred_native_fp = pred_native_fp + (x_eval - x_bar)[:, None, None] * bf_nat_fp
 
     r_diag = np.diagonal(s2["R_blocks"], axis1=1, axis2=2)
@@ -1083,21 +1069,22 @@ def cap_stars_per_ccd_golden_first(
     """Cap selected training stars to at most ``max_per_ccd`` per CCD, keeping golden stars first."""
     if max_per_ccd <= 0:
         return keep_mask.copy()
+
+    def _cap(idx: np.ndarray, limit: int, seed: int) -> np.ndarray:
+        if len(idx) <= limit:
+            return idx
+        if limit <= 0:
+            return np.empty(0, dtype=int)
+        return np.sort(
+            np.random.RandomState(seed % (2**32)).choice(idx, size=limit, replace=False)
+        )
+
     out = np.zeros(len(ccd), dtype=bool)
     for c in np.unique(ccd[keep_mask]):
         mc = (ccd == c) & keep_mask
-        g_idx = np.flatnonzero(mc & gold_mask)
-        a_idx = np.flatnonzero(mc & (~gold_mask))
-        if len(g_idx) > max_per_ccd:
-            rng = np.random.RandomState((int(eid) * 100 + int(c)) % (2**32))
-            g_idx = np.sort(rng.choice(g_idx, size=max_per_ccd, replace=False))
-        rem = max(0, max_per_ccd - len(g_idx))
-        if len(a_idx) > rem:
-            if rem > 0:
-                rng = np.random.RandomState((int(eid) * 100 + int(c) + 2000) % (2**32))
-                a_idx = np.sort(rng.choice(a_idx, size=rem, replace=False))
-            else:
-                a_idx = np.array([], dtype=int)
+        base_seed = int(eid) * 100 + int(c)
+        g_idx = _cap(np.flatnonzero(mc & gold_mask), max_per_ccd, base_seed)
+        a_idx = _cap(np.flatnonzero(mc & (~gold_mask)), max_per_ccd - len(g_idx), base_seed + 2000)
         out[g_idx] = True
         out[a_idx] = True
     return out

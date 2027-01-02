@@ -1,105 +1,20 @@
 """Unit and property tests for the colour term of the pixel PSF, without JAX."""
 
-import logging
-import math
-from pathlib import Path
-
-import h5py
 import numpy as np
 import pytest
 from astropy.io import fits
-from astropy.wcs import WCS
 
 from tael.colour_term import (
-    GALAXY_MAG_BLN,
-    GALAXY_MAG_KNOTS,
-    GALAXY_MAG_VDCR,
-    GALAXY_MAG_BLN_HSC_G,
-    GALAXY_MAG_BLN_HSC_Z,
-    MEAN_GALAXY_BLN_644,
-    MEAN_GALAXY_BLN_HSC_G,
-    MEAN_GALAXY_BLN_HSC_Z,
-    MEAN_GALAXY_VDCR,
-    MW_DUST_DBLN_HSC_G_PER_EBV,
-    MW_DUST_DBLN_HSC_Z_PER_EBV,
+    FAINT_STAR_MAG_KNOTS,
+    GAIA_MAG_KNOTS,
+    GAIA_STAR_COLOUR_TABLE,
     MEAN_STAR_BLN_644,
     MEAN_STAR_VDCR,
     V_DCR_REF_ARCSEC2,
     evaluate_chromatic_3_from_header,
-    focal_plane_arcmin,
-    galaxy_fallback_spectral_moments,
+    gaia_star_spectral_moments,
     predict_physical_chromatic_moments,
 )
-from tael.evaluate import (
-    native_psf_stamps,
-)
-from tael import psfex_reg as R
-
-def _write_synthetic_psf_fits(path: Path, ccd: int, *, sampling: float = 0.7, lanczos_a: int = 7, chrom_mode: str = "phys_prior"):
-    n_mod = 73
-    yy, xx = np.mgrid[:n_mod, :n_mod]
-    c = n_mod // 2
-    sig = 2.0 / sampling
-    p0 = np.exp(-0.5 * ((xx - c) ** 2 + (yy - c) ** 2) / (sig**2))
-    p0 /= np.sum(native_psf_stamps(p0[None], sampling, lanczos_a=lanczos_a))
-
-    # Analytical Gaussian Lie derivatives on model grid:
-    # dP/dg1 = ((x^2 - y^2)/sig^2) * P0, dP/dg2 = (2xy/sig^2) * P0,
-    # dP/dlnT = ((r^2/(2*sig^2)) - 1) * P0
-    x = xx - c
-    y = yy - c
-    r2 = x * x + y * y
-    dg1 = ((x * x - y * y) / (sig**2)) * p0
-    dg2 = ((2.0 * x * y) / (sig**2)) * p0
-    dlnT = ((0.5 * r2 / (sig**2)) - 1.0) * p0
-
-    basis = np.zeros((6, n_mod, n_mod), dtype=np.float32)
-    basis[0] = p0.astype(np.float32)
-
-    col = fits.Column(
-        name="PSF_MASK",
-        format=f"{6 * n_mod * n_mod}E",
-        dim=f"({n_mod},{n_mod},6)",
-        array=basis[None, ...],
-    )
-    tbhdu = fits.BinTableHDU.from_columns([col], name="PSF_DATA")
-    hdr = tbhdu.header
-    hdr["POLNAXIS"] = 2
-    hdr["POLNGRP"] = 1
-    hdr["POLDEG1"] = 2
-    hdr["POLNAME1"] = "XWIN_IMAGE"
-    hdr["POLNAME2"] = "YWIN_IMAGE"
-    hdr["POLGRP1"] = 1
-    hdr["POLGRP2"] = 1
-    hdr["POLZERO1"] = R.XC
-    hdr["POLSCAL1"] = R.LX
-    hdr["POLZERO2"] = R.YC
-    hdr["POLSCAL2"] = R.LY
-    hdr["PSF_SAMP"] = sampling
-    hdr["ACCEPTED"] = 50
-    hdr["CHI2"] = 1.05
-    hdr["RSV_OK"] = True
-    hdr["JPSF_LA"] = lanczos_a
-    hdr["JPSF_CM"] = chrom_mode
-    hdr["JPSF_TZ2"] = 0.35
-    hdr["JPSF_DU1"] = -0.6
-    hdr["JPSF_DU2"] = 0.8
-    hdr["JPSF_TPS"] = 0.16
-    hdr["JPSF_RBL"] = MEAN_STAR_BLN_644
-    hdr["JPSF_RVD"] = MEAN_STAR_VDCR
-
-    sf_grid = np.zeros((2, 3, 12, 6), dtype=np.float32)
-    sf_stamps = np.stack([dg1, dg2, dlnT], axis=0).astype(np.float32)
-    hdul = fits.HDUList(
-        [
-            fits.PrimaryHDU(),
-            tbhdu,
-            fits.ImageHDU(sf_grid, name="STAR_FIELD"),
-            fits.ImageHDU(sf_stamps, name="STAR_FIELD_STAMPS"),
-        ]
-    )
-    hdul.writeto(path, overwrite=True)
-    return hdr
 
 
 def test_header_chromatic_matches_physical_formula_and_zero_fallback():
@@ -137,67 +52,6 @@ def test_header_chromatic_matches_physical_formula_and_zero_fallback():
     )
 
 
-
-
-TILE_RA, TILE_DEC = np.array([144.0, 144.1]), np.array([60.0, 60.0])
-
-
-def _tile_psf(tmp_path, frostz_sed, *, mag_auto=(22.0, 22.0, 24.5), chromatic_psf=False):
-    """The multi-epoch PSF of three objects on two exposures of tile 144.300,
-    the second without a PSF model; returns the tile's catalogue and its PSFs."""
-    good, declined = "2236653", "2236654"
-    wcs = WCS(naxis=2)
-    wcs.wcs.crpix = [1024.0, 2306.0]
-    wcs.wcs.cdelt = [-5.19e-5, 5.19e-5]
-    wcs.wcs.crval = [144.0, 60.0]
-    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-    dirs = [tmp_path / e / "psfex_runner" / "output" for e in (good, declined)]
-    for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
-    _write_synthetic_psf_fits(dirs[0] / f"star_split_ratio_90-{good}-22.psf", 22)
-    headers = tmp_path / "log_exp_headers.sqlite"
-    with SqliteDict(str(headers)) as db:
-        for e in (good, declined):
-            db[e] = [{"WCS": wcs}] * 40
-        db.commit()
-    ra, dec = wcs.all_pix2world([500.0, 1000.0, 1500.0], [1200.0, 2300.0, 3400.0], 0)
-    number = np.arange(1, 4)
-    epochs = [
-        fits.BinTableHDU(np.array(
-            [(i, e, 22) for i in number],
-            dtype=[("NUMBER", "i4"), ("EXP_NAME", "U7"), ("CCD_N", "i4")],
-        ), name=f"EPOCH_{k}")
-        for k, e in enumerate((good, declined))
-    ]
-    objects = np.array(
-        list(zip(number, np.full(3, 2), ra, dec, mag_auto)),
-        dtype=[
-            ("NUMBER", "i8"),
-            ("N_EPOCH", "i4"),
-            ("XWIN_WORLD", "f8"),
-            ("YWIN_WORLD", "f8"),
-            ("MAG_AUTO", "f4"),
-        ],
-    )
-    cat = tmp_path / "sexcat-144-300.fits"
-    fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(name="LDAC_IMHEAD"),
-                  fits.BinTableHDU(objects, name="LDAC_OBJECTS"), *epochs]).writeto(
-                      cat, overwrite=True)
-    PSFExInterpolator(
-        None, str(cat), str(tmp_path), "-144-300", logging.getLogger("test_colour_term"),
-        pos_params=["XWIN_WORLD", "YWIN_WORLD"], get_shapes=True, star_thresh=22,
-        chi2_thresh=2, frostz_sed=str(frostz_sed) if frostz_sed else None,
-        chromatic_psf=chromatic_psf,
-    ).process_me([str(d) for d in dirs], "star_split_ratio_90", str(headers))
-    return cat, tmp_path / "galaxy_psf-144-300.sqlite"
-
-
-
-
-
-
-
-
 def test_psf_size_follows_colour_as_held_out_stars_do():
     """The slope of ln(PSF area) with b_ln is what held-out single stars of 1,766 exposures
     show: steeper in sharp seeing, where the optics' part counts more."""
@@ -211,13 +65,6 @@ def test_gaia_2d_desi_table_smooth_across_magnitudes_and_past_21_5():
     """2D Gaia (BP-RP, r) table is smooth across magnitudes including r > 21.5,
     shifts faint red stars redward relative to bright stars, and supplies
     0.25-mag knots for unmatched stars beyond r = 21.0."""
-    from tael.colour_term import (
-        FAINT_STAR_MAG_KNOTS,
-        GAIA_MAG_KNOTS,
-        GAIA_STAR_COLOUR_TABLE,
-        gaia_star_spectral_moments,
-    )
-
     assert GAIA_STAR_COLOUR_TABLE == "gaia2d_desi"
     assert GAIA_MAG_KNOTS[-1] > 22.0
     assert FAINT_STAR_MAG_KNOTS[-1] > 22.2
@@ -284,18 +131,6 @@ def test_star_colour_table_card_guards_low_count():
         star_colour_table="gaia2d_desi",
     )
     assert m_gaia["star_colour_table"] == "gaia2d_desi"
-
-
-def _write_constant_healpix_bintable(path, value, nside=8, row_len=16):
-    """Write a HEALPix 2D BINTABLE FITS dust map matching sfd_ebv.fits layout."""
-    npix = 12 * nside * nside
-    data = np.full((npix // row_len, row_len), value, dtype=">f4")
-    col = fits.Column(name="TEMPERATURE", format=f"{row_len}E", array=data)
-    hdu = fits.BinTableHDU.from_columns([col])
-    hdu.header["NSIDE"] = nside
-    hdu.header["ORDERING"] = "RING"
-    hdu.header["COORDSYS"] = "G"
-    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path, overwrite=True)
 
 
 

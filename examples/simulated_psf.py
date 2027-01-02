@@ -18,9 +18,7 @@ from astropy.io import fits
 from matplotlib.patches import Rectangle
 
 from tael.colour_term import evaluate_chromatic_3_from_header
-from tael.psfex_reg import CCD_NX, CCD_NY, ccd_center_fp
-
-ARCMIN_PER_PIX = 0.187 / 60.0
+from tael.psfex_reg import ARCMIN_PER_PIX, CCD_NX, CCD_NY, ccd_center_fp
 
 
 def build_40ccd_grid(nx_sub=4, ny_sub=8):

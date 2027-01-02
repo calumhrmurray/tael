@@ -1,6 +1,5 @@
 """Unit & physics invariant tests for unified standalone zero-PSFEx Rung 2 non-affine PSF."""
 
-import logging
 from dataclasses import replace
 
 import numpy as np
@@ -450,7 +449,7 @@ def test_flux_linear_bf_asymptote_and_sparse_empty_ccds():
 def test_rung2_nonaffine_chromatic_and_standalone_psf_interpsfex_roundtrip(tmp_path):
     """End-to-end Stack-5 unified verification:
     1. The fit reads star catalogues and their Gaia colours, fits 40-CCD non-affine + 12-param
-       chromatic, and emits .psf files readable directly by PSFExInterpolator.interpsfex.
+       chromatic, and emits .psf files readable directly by ``evaluate_psfex``.
     2. Both star-colour-fitted (JPSF_RBL=0) and no-star-colour (JPSF_RBL=REF_BLN_MEAN_PSF_STAR)
        header paths work cleanly.
     3. The stars' size grows with their flux, and the two zero-flux STAR_FIELD slots,
@@ -555,7 +554,7 @@ def test_rung2_nonaffine_chromatic_and_standalone_psf_interpsfex_roundtrip(tmp_p
     gaia_cat = tmp_path / "gaia.npz"
     np.savez(gaia_cat, **{key: np.concatenate(columns) for key, columns in gaia.items()})
 
-    # 1. With star colours + chromatic headers + interpsfex roundtrip
+    # 1. With star colours + chromatic headers + evaluate_psfex roundtrip
     out_dir = tmp_path / "psf_out"
     summary = run_standalone_rung2_exposure(
         train_paths, res_paths, out_dir, prior_mode="stack5", gaia_cat=str(gaia_cat))

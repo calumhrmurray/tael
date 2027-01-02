@@ -393,17 +393,10 @@ def orthogonalize_against_base6(
 ) -> np.ndarray:
     """Orthogonalize a 2D stamp ``(n, n)`` against ``[mean_model, d/dx, d/dy, d/dg1, d/dg2, d/dlnT]``."""
     n_mod = mean_model.shape[-1]
-    d_dx, d_dy, d_g1, d_g2, d_T = stamp_lie_derivatives(
+    derivs = stamp_lie_derivatives(
         jnp.asarray(mean_model, dtype=jnp.float64), jnp.zeros((2,), dtype=jnp.float64)
     )
-    basis = [
-        np.asarray(mean_model, dtype=np.float64),
-        np.asarray(d_dx, dtype=np.float64),
-        np.asarray(d_dy, dtype=np.float64),
-        np.asarray(d_g1, dtype=np.float64),
-        np.asarray(d_g2, dtype=np.float64),
-        np.asarray(d_T, dtype=np.float64),
-    ]
+    basis = [np.asarray(x, dtype=np.float64) for x in (mean_model, *derivs)]
     Q_base, _ = np.linalg.qr(np.stack(basis, axis=0).reshape(6, -1).T)
     vec = np.asarray(stamp_mod, dtype=np.float64).ravel()
     vec = vec - Q_base @ (Q_base.T @ vec)

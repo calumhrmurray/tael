@@ -1,6 +1,5 @@
 """Tests for STAR_FIT tables: leave-one-out shifts, and precision rebuild."""
 
-import logging
 from pathlib import Path
 
 import numpy as np

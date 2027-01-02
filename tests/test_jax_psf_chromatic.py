@@ -3,10 +3,6 @@
 import numpy as np
 import pytest
 
-import jax
-
-jax.config.update("jax_enable_x64", True)
-
 from tael.colour_term import (
     MEGACAM_CALIBRATED,
     evaluate_chromatic_3_from_header,
@@ -22,18 +18,6 @@ from tael.chromatic import (
     spectral_moments_from_powerlaw_gi,
     spectral_moments_from_sed,
 )
-
-
-def _make_moffat(n=73, fwhm=4.5, beta=3.0, g1=0.0, g2=0.0):
-    yy, xx = np.mgrid[:n, :n]
-    x = (xx - n // 2).astype(float)
-    y = (yy - n // 2).astype(float)
-    sc = 1.0 / np.sqrt(max(1.0 - g1 * g1 - g2 * g2, 0.25))
-    xs = sc * ((1.0 - g1) * x - g2 * y)
-    ys = sc * (-g2 * x + (1.0 + g1) * y)
-    alpha = fwhm / (2.0 * np.sqrt(2.0 ** (1.0 / beta) - 1.0))
-    img = (1.0 + (xs * xs + ys * ys) / (alpha * alpha)) ** (-beta)
-    return img / img.sum()
 
 
 def test_maunakea_refraction_matches_galsim_dcr():
