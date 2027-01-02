@@ -304,7 +304,15 @@ def _get_spatial_prior_eig(
     camera: CameraGeometry = MEGACAM,
 ):
     """Precompute and cache eigendecompositions of the (6*N_CCD)x(6*N_CCD) spatial priors."""
-    key = (camera.name, int(camera.fp_poly_degree), tuple(ccd_rms_shape), tuple(ccd_rms_size), float(fp_poly_rms))
+    key = (
+        camera.name,
+        int(camera.fp_poly_degree),
+        float(camera.fp_poly_decay),
+        float(camera.fp_corner_radius),
+        tuple(ccd_rms_shape),
+        tuple(ccd_rms_size),
+        float(fp_poly_rms),
+    )
     if key in _SPATIAL_PRIOR_CACHE:
         return _SPATIAL_PRIOR_CACHE[key]
 
@@ -316,9 +324,9 @@ def _get_spatial_prior_eig(
         cx, cy = camera.ccd_center_fp(c)
         lx_fp, ly_fp = camera.ccd_half_size_fp(c)
         fx_c, fy_c = cx + lx_fp * u, cy + ly_fp * v
-        poly_c = camera.focal_plane_poly(fx_c, fy_c)
+        poly_c = camera.focal_plane_poly_prior(fx_c, fy_c, rms=float(fp_poly_rms))
         modes.append(project.T @ poly_c)
-    Phi = np.concatenate(modes, axis=0) * float(fp_poly_rms)
+    Phi = np.concatenate(modes, axis=0)
     K_fp = Phi @ Phi.T
 
     def _eig(ccd_rms):

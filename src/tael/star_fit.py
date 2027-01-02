@@ -372,7 +372,7 @@ def rebuild_exposure_precision(
     xy = np.column_stack([fx, fy]) * cam.arcmin_per_pix
     modes = reg.ortho_design(u_fp, v_fp)
 
-    poly = cam.focal_plane_poly(fx, fy) * cam.fp_poly_rms
+    poly = cam.focal_plane_poly_prior(fx, fy)
 
     kernel = str(kernel_meta["kernel"])
     p_shape = np.asarray(kernel_meta["p_shape"], dtype=np.float64)

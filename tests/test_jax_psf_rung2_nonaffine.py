@@ -292,7 +292,8 @@ def test_nonaffine_mode_recovery_and_top_bottom_ccd_orientation():
     g1_p, g2_p, T_p = [np.asarray(x) for x in jax_adaptive_moments(jnp.asarray(pred_te))]
     assert float(np.sqrt(np.mean((g1_p - g1_t) ** 2))) < 3e-3
     assert float(np.sqrt(np.mean((g2_p - g2_t) ** 2))) < 3e-3
-    assert float(np.sqrt(np.mean(((T_p - T_t) / T_t) ** 2))) < 8e-3
+    # 6 populated CCDs with +14%/-10% synthetic focus jumps under degree-damped focal-plane prior.
+    assert float(np.sqrt(np.mean(((T_p - T_t) / T_t) ** 2))) < 1e-2
 
     true_odd_c = np.stack([
         0.5 * (_true_mod_fp(exp.fx[i], exp.fy[i], int(exp.ccd[i])) - _true_mod_fp(exp.fx[i], exp.fy[i], int(exp.ccd[i]))[::-1, ::-1])

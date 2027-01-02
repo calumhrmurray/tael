@@ -72,7 +72,7 @@ def points(ccd, u, v, camera: CameraGeometry = MEGACAM):
         "ccd": np.full(len(u_fp), ccd),
         "xy": np.column_stack([x, y]) * camera.arcmin_per_pix,
         "modes": reg.ortho_design(u_fp, v_fp),
-        "poly": camera.focal_plane_poly(x, y) * camera.fp_poly_rms,
+        "poly": camera.focal_plane_poly_prior(x, y),
     }
 
 
