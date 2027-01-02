@@ -114,6 +114,10 @@ def hsc_nonaffine_config(
     The brighter-fatter effect's own 2D stamp is off: one bright binary or
     nearly saturated star among the training stars pulls it on all 104 chips.
     Set ``bf_2d_stage1`` where every training star is a vetted single star.
+
+    The smoothing over the camera is estimated on the 1024 stars with the
+    smallest hash of their position (``eb_by_position``), so exchanging 0.5% of
+    a visit's stars moves the PSF area by ~2e-4 over the camera, not ~12e-4.
     """
     b = str(band).strip().lower()
     if b == "g":
@@ -139,6 +143,7 @@ def hsc_nonaffine_config(
         ),
         use_brighter_fatter=True,
         bf_2d_stage1=False,
+        eb_by_position=True,
     )
 
 
@@ -383,6 +388,7 @@ def jax_nonaffine_star_fields(
             use_brighter_fatter=cfg.use_brighter_fatter,
             chrom_shift_tr=chrom_shift_tr,
             eb_max_stars=cfg.eb_max_stars,
+            eb_by_position=cfg.eb_by_position,
             pre_hyper=pre_hyper,
             return_loo=(which == 0),
             single_tr=exp.single[tr_idx],

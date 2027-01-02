@@ -174,6 +174,24 @@ def stratified_subsample_indices(ccd: np.ndarray, max_n: int) -> np.ndarray:
     return np.sort(order[pick])
 
 
+def position_subsample_indices(xy: np.ndarray, max_n: int) -> np.ndarray:
+    """Indices of the ``max_n`` stars with the smallest hash of their position, in input order.
+
+    Which stars are picked depends on each star alone, so exchanging k stars changes at most
+    k of the subsample. A stride over the stars in CCD order instead shifts with every star
+    removed before it, and draws a nearly new subsample when one star is exchanged.
+    """
+    n = len(xy)
+    if max_n <= 0 or n <= max_n:
+        return np.arange(n, dtype=np.int64)
+    q = np.round(np.asarray(xy, dtype=np.float64) * 1e4).astype(np.int64).view(np.uint64)
+    h = q[:, 0] * np.uint64(0x9E3779B97F4A7C15) ^ q[:, 1] * np.uint64(0xC2B2AE3D27D4EB4F)
+    h ^= h >> np.uint64(31)
+    h *= np.uint64(0xBF58476D1CE4E5B9)
+    h ^= h >> np.uint64(29)
+    return np.sort(np.argsort(h, kind="stable")[:max_n])
+
+
 def _aniso_distance(
     xy_a: jnp.ndarray,
     xy_b: jnp.ndarray,
@@ -303,13 +321,15 @@ def fit_eb_gp(
     prior_sigma: float = 0.9,
     maxiter: int = 25,
     eb_max_stars: int = 1024,
+    eb_by_position: bool = False,
 ) -> tuple[np.ndarray, float, float]:
     """Module-level JIT Empirical-Bayes MAP optimizer with zero per-exposure XLA recompiles.
 
     When ``eb_max_stars > 0`` and ``len(y_tr) > eb_max_stars``, uses a deterministic
-    CCD-stratified subsample of size ``eb_max_stars`` (single fixed XLA bucket) to
-    estimate the atmospheric and noise scalar hyperparameters while the final GP solve
-    uses all stars.
+    subsample of size ``eb_max_stars`` (single fixed XLA bucket) to estimate the
+    atmospheric and noise scalar hyperparameters while the final GP solve uses all stars:
+    the stars with the smallest hash of their position if ``eb_by_position``
+    (:func:`position_subsample_indices`), else a stride over the stars in CCD order.
     """
     k_base = kernel.replace("aniso_", "")
     aniso = kernel.startswith("aniso_")
@@ -326,7 +346,10 @@ def fit_eb_gp(
         g_np = {k: (v[:, :n_real] if k == "poly" and v.ndim == 3 else v[:n_real]) for k, v in g_np.items()}
         y_np, fv_np = y_np[:n_real], fv_np[:n_real]
 
-    sub = stratified_subsample_indices(g_np["ccd"], eb_max_stars)
+    if eb_by_position:
+        sub = position_subsample_indices(g_np["xy"], eb_max_stars)
+    else:
+        sub = stratified_subsample_indices(g_np["ccd"], eb_max_stars)
     n_sub = len(sub)
     n_pad = int(eb_max_stars) if (eb_max_stars > 0 and n_sub <= eb_max_stars) else next_bucket(n_sub, STAR_BUCKETS)
     gp_pad = {}
@@ -655,6 +678,7 @@ def solve_stage2_fisher_gp(
     use_brighter_fatter: bool = True,
     chrom_shift_tr: Optional[np.ndarray] = None,
     eb_max_stars: int = 1024,
+    eb_by_position: bool = False,
     pre_hyper: Optional[dict] = None,
     return_loo: bool = True,
     single_tr: Optional[np.ndarray] = None,
@@ -707,13 +731,13 @@ def solve_stage2_fisher_gp(
         p_shape, c_noise_g, floor_g = fit_eb_gp(
             geom_tr_raw, y3_nobf[:, :2], fv_g_tr, p_shape,
             init_c_noise=1.0, init_floor=shape_floor, kernel=kernel,
-            eb_max_stars=eb_max_stars,
+            eb_max_stars=eb_max_stars, eb_by_position=eb_by_position,
         )
         p_size, c_noise_t, floor_t = fit_eb_gp(
             {k: v[single] for k, v in geom_tr_raw.items()},
             y3_nobf[single, 2:3] - float(np.mean(y3_nobf[single, 2:3])), fv_t_tr[single], p_size,
             init_c_noise=1.0, init_floor=size_floor, kernel=kernel,
-            eb_max_stars=eb_max_stars,
+            eb_max_stars=eb_max_stars, eb_by_position=eb_by_position,
         )
 
     # Pad training & target geometries into fixed XLA buckets

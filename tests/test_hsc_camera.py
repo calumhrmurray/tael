@@ -11,13 +11,46 @@ from tael.colour_term import (
     HSC_Z_P_SEE,
 )
 from tael.data import build_camera_exposure
+from tael.gp_kernel import position_subsample_indices, stratified_subsample_indices
 from tael.pipeline import (
+    default_nonaffine_config,
     hsc_nonaffine_config,
     jax_nonaffine_star_fields,
 )
 from tael import psfex_reg as R
 from tael.camera import HSC, MEGACAM, get_camera
 from tael.visit_file import read_visit_psf, write_visit_psf
+
+
+def _picked(xy, idx):
+    return {tuple(p) for p in np.round(xy[idx], 6)}
+
+
+def test_position_subsample_survives_an_exchange_of_stars():
+    """Exchanging 25 of 5000 stars changes at most 50 of the 1024 picked for the smoothing."""
+    rng = np.random.default_rng(3)
+    xy = rng.uniform(-45.0, 45.0, (5000, 2))
+    ccd = rng.integers(0, 104, 5000)
+    keep = np.sort(rng.choice(5000, 4975, replace=False))
+    xy2 = np.vstack([xy[keep], rng.uniform(-45.0, 45.0, (25, 2))])
+    ccd2 = np.concatenate([ccd[keep], rng.integers(0, 104, 25)])
+
+    a = position_subsample_indices(xy, 1024)
+    b = position_subsample_indices(xy2, 1024)
+    assert len(a) == len(b) == 1024 and np.all(np.diff(a) > 0)
+    assert len(_picked(xy, a) ^ _picked(xy2, b)) <= 2 * 25
+
+    a = stratified_subsample_indices(ccd, 1024)
+    b = stratified_subsample_indices(ccd2, 1024)
+    assert len(_picked(xy, a) ^ _picked(xy2, b)) > 500
+
+    np.testing.assert_array_equal(position_subsample_indices(xy[:900], 1024), np.arange(900))
+
+
+def test_subaru_smoothing_is_estimated_on_the_position_subsample():
+    assert hsc_nonaffine_config("g").eb_by_position
+    assert hsc_nonaffine_config("z").eb_by_position
+    assert not default_nonaffine_config().eb_by_position
 
 
 def test_megacam_camera_matches_psfex_reg():

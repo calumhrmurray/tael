@@ -125,7 +125,8 @@ class Rung2NonAffineConfig:
 
     # Stage 2: Unified Fisher-optimal cross-CCD GP + brighter-fatter + chromatic
     kernel: str = "aniso_exp"       # "exp" | "aniso_exp"
-    eb_max_stars: int = 1024        # CCD-stratified EB subsample size (0 uses all training stars)
+    eb_max_stars: int = 1024        # EB subsample size (0 uses all training stars)
+    eb_by_position: bool = False    # EB subsample by hash of position, stable when stars are exchanged (else a stride in CCD order)
     aperture_sigma_mult: float = 4.5
     n_irls: int = 2
     huber_z: float = 3.5
@@ -984,6 +985,7 @@ def fit_rung2_nonaffine_exposure(
         use_brighter_fatter=cfg.use_brighter_fatter,
         chrom_shift_tr=chrom_ctx["shift"][tr_idx] if use_chrom else None,
         eb_max_stars=cfg.eb_max_stars,
+        eb_by_position=cfg.eb_by_position,
         single_tr=exp.single[tr_idx],
         added_size_offset_bins=cfg.added_size_offset_bins,
     )
