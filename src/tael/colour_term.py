@@ -168,6 +168,15 @@ HSC_G_VDCR_REF_ARCSEC2: float = 272.3e-4
 HSC_G_OFFSET: float = -0.00201
 MW_DUST_DBLN_HSC_G_PER_EBV: float = -0.0253
 
+# Single-visit tael Subaru g chromatic size law, fitted on 133,558 5-fold held-out
+# Gaia DR4 stars (G = 17.5 to 20.5, SNR > 50, BP - RP = 0.6 to 2.9) across 66
+# single visits (T = 0.07 to 1.44 arcsec^2, median 0.276). Errors: +-0.021 (p_see),
+# +-0.0057 arcsec^2 (dT_opt). Single-visit tael models carry zero size offset at
+# HSC_G_BLN_REF (unlike Subaru's coadd PSFEx model, which carries HSC_G_OFFSET).
+HSC_G_VISIT_P_SEE: float = 0.689
+HSC_G_VISIT_DT_OPT_ARCSEC2: float = -0.0320
+HSC_G_VISIT_OFFSET: float = 0.0
+
 # The colour term of Subaru z. Fitted on 88,362 clean single Gaia DR4 stars
 # (G = 18 to 19.5 for slopes; 127,372 stars G = 18 to 20 for offset) in 742
 # coadds, using the coadd WCS pixel scale and 51x51 stamps matching ngmix.
@@ -186,6 +195,11 @@ MW_DUST_DBLN_HSC_Z_PER_EBV: float = -0.00137
 _HSC_COLOUR_LAW: dict[str, tuple[float, float, float, float]] = {
     "g": (HSC_G_OFFSET, HSC_G_P_SEE, HSC_G_DT_OPT_ARCSEC2, HSC_G_BLN_REF),
     "z": (HSC_Z_OFFSET, HSC_Z_P_SEE, HSC_Z_DT_OPT_ARCSEC2, HSC_Z_BLN_REF),
+}
+
+_HSC_VISIT_COLOUR_LAW: dict[str, tuple[float, float, float, float]] = {
+    "g": (HSC_G_VISIT_OFFSET, HSC_G_VISIT_P_SEE, HSC_G_VISIT_DT_OPT_ARCSEC2, HSC_G_BLN_REF),
+    "z": (0.0, HSC_Z_P_SEE, HSC_Z_DT_OPT_ARCSEC2, HSC_Z_BLN_REF),
 }
 
 
@@ -218,10 +232,9 @@ class MegacamChromaticTensor:
 MEGACAM_CALIBRATED = MegacamChromaticTensor()
 
 # Subaru Hyper Suprime-Cam chromatic tensors: keep the refraction term with a
-# free strength (defaulting to the 3% residual astrometric DCR fraction of the
-# prime-focus ADC until per-visit star ellipticity/size tests in g and z bound
-# it below the shear-bias threshold), alongside each band's calibrated seeing
-# and optical chromatic size law (HSC_G_* and HSC_Z_*).
+# free strength (defaulting to the 3% upper bound of the prime-focus ADC;
+# 51-visit held-out g star tests bound parallactic DCR to < 0.02 at 2-sigma,
+# consistent with zero), alongside each band's single-visit chromatic size law.
 HSC_ADC_RESIDUAL_DCR_FRACTION: float = 0.03
 
 
@@ -237,10 +250,10 @@ def hsc_chromatic_tensor(
     m2_opt_x_arcsec2: float = 0.0,
     m2_opt_y_arcsec2: float = 0.0,
 ) -> MegacamChromaticTensor:
-    """Build an HSC chromatic tensor with configurable ADC-residual DCR strength."""
+    """Build an HSC single-visit chromatic tensor with configurable ADC-residual DCR strength."""
     b = str(band).strip().lower()
     if b == "g":
-        p_see, dt_opt = HSC_G_P_SEE, HSC_G_DT_OPT_ARCSEC2
+        p_see, dt_opt = HSC_G_VISIT_P_SEE, HSC_G_VISIT_DT_OPT_ARCSEC2
     elif b == "z":
         p_see, dt_opt = HSC_Z_P_SEE, HSC_Z_DT_OPT_ARCSEC2
     else:
@@ -457,21 +470,26 @@ def gaia_star_spectral_moments(
     return b_ln, v_dcr, valid
 
 
-def hsc_dlnT(band: str, b_ln, T_psf_arcsec2):
-    """ln(T of an object's PSF in Subaru ``band`` / T of the coadd's PSF model)."""
-    offset, p_see, dt_opt, b_ref = _HSC_COLOUR_LAW[band]
+def hsc_dlnT(band: str, b_ln, T_psf_arcsec2, *, visit_psf: bool = False):
+    """ln(T of an object's PSF in Subaru ``band`` / T of the coadd's PSF model).
+
+    When ``visit_psf=True``, uses the zero-offset single-visit ``tael`` chromatic law
+    for coadds stacked from per-visit ``tael`` PSF models.
+    """
+    table = _HSC_VISIT_COLOUR_LAW if visit_psf else _HSC_COLOUR_LAW
+    offset, p_see, dt_opt, b_ref = table[band]
     slope = p_see + dt_opt / T_psf_arcsec2
     return offset + slope * (b_ln - b_ref)
 
 
-def hsc_g_dlnT(b_ln_hsc_g, T_psf_arcsec2):
+def hsc_g_dlnT(b_ln_hsc_g, T_psf_arcsec2, *, visit_psf: bool = False):
     """ln(T of an object's PSF in Subaru g / T of the coadd's PSF model)."""
-    return hsc_dlnT("g", b_ln_hsc_g, T_psf_arcsec2)
+    return hsc_dlnT("g", b_ln_hsc_g, T_psf_arcsec2, visit_psf=visit_psf)
 
 
-def hsc_z_dlnT(b_ln_hsc_z, T_psf_arcsec2):
+def hsc_z_dlnT(b_ln_hsc_z, T_psf_arcsec2, *, visit_psf: bool = False):
     """ln(T of an object's PSF in Subaru z / T of the coadd's PSF model)."""
-    return hsc_dlnT("z", b_ln_hsc_z, T_psf_arcsec2)
+    return hsc_dlnT("z", b_ln_hsc_z, T_psf_arcsec2, visit_psf=visit_psf)
 
 
 def galaxy_fallback_spectral_moments(
@@ -724,27 +742,14 @@ def observing_geometry(
 
 
 def exposure_geometry_from_header(hdr, *, lat_deg: float = MAUNAKEA_LAT_DEG) -> dict[str, float]:
-    """Extract observing geometry from a MegaCam FITS header.
+    """Extract observing geometry from a MegaCam or HSC FITS header.
 
-    When hour angle (``HA`` / ``OBJCTHA``) is absent, sets ``dcr_u1 = dcr_u2 = 0``
-    (zero directional DCR ellipticity rather than assuming a meridian angle) while
+    Computes hour angle from ``HA`` / ``OBJCTHA`` when present, or from ``LST - RA``
+    for HSC headers. When neither is available, sets ``dcr_u1 = dcr_u2 = 0`` while
     still computing ``tan2_z`` from ``AIRMASS`` when available.
     """
-    ha_raw = hdr.get("HA", hdr.get("OBJCTHA", None))
-    has_ha = ha_raw is not None and (not isinstance(ha_raw, str) or bool(ha_raw.strip()))
-    ha_deg = 0.0
-    if has_ha:
-        try:
-            ha_deg = parse_sexagesimal(ha_raw, is_hours=isinstance(ha_raw, str) and ":" in ha_raw)
-            if not math.isfinite(ha_deg):
-                has_ha = False
-                ha_deg = 0.0
-        except (TypeError, ValueError):
-            has_ha = False
-            ha_deg = 0.0
-
-    dec_raw = hdr.get("DEC", hdr.get("DEC_DEG", 45.0))
-    ra_raw = hdr.get("RA", hdr.get("RA_DEG", 0.0))
+    dec_raw = hdr.get("BORE-DEC", hdr.get("DEC", hdr.get("DEC_DEG", 45.0)))
+    ra_raw = hdr.get("BORE-RA", hdr.get("RA", hdr.get("RA_DEG", 0.0)))
     try:
         dec_deg = parse_sexagesimal(dec_raw, is_hours=False)
         if not math.isfinite(dec_deg):
@@ -758,7 +763,30 @@ def exposure_geometry_from_header(hdr, *, lat_deg: float = MAUNAKEA_LAT_DEG) -> 
     except (TypeError, ValueError):
         ra_deg = 0.0
 
-    airmass_raw = hdr.get("AIRMASS", None)
+    ha_raw = hdr.get("HA", hdr.get("OBJCTHA", None))
+    has_ha = ha_raw is not None and (not isinstance(ha_raw, str) or bool(ha_raw.strip()))
+    ha_deg = 0.0
+    if has_ha:
+        try:
+            ha_deg = parse_sexagesimal(ha_raw, is_hours=isinstance(ha_raw, str) and ":" in ha_raw)
+            if not math.isfinite(ha_deg):
+                has_ha = False
+                ha_deg = 0.0
+        except (TypeError, ValueError):
+            has_ha = False
+            ha_deg = 0.0
+    if not has_ha:
+        lst_raw = hdr.get("LST", hdr.get("LST-STR", None))
+        if lst_raw is not None and (not isinstance(lst_raw, str) or bool(lst_raw.strip())):
+            try:
+                lst_deg = parse_sexagesimal(lst_raw, is_hours=True)
+                if math.isfinite(lst_deg):
+                    ha_deg = ((lst_deg - ra_deg + 180.0) % 360.0) - 180.0
+                    has_ha = True
+            except (TypeError, ValueError):
+                pass
+
+    airmass_raw = hdr.get("AIRMASS", hdr.get("BORE-AIRMASS", hdr.get("SECZ-STR", None)))
     airmass_val: Optional[float] = None
     if airmass_raw is not None and (not isinstance(airmass_raw, str) or bool(airmass_raw.strip())):
         try:

@@ -258,3 +258,33 @@ def test_stream_visit_psf_e2e_cleanup_idempotency_and_empty(tmp_path):
     assert rc == 0
     assert out_cli.exists()
     assert list(scratch.glob("*")) == []
+
+
+def test_hsc_single_visit_chromatic_law_and_lst_header_geometry():
+    # Single-visit HSC g tensor uses calibrated single-visit parameters;
+    # coadd hsc_dlnT preserves Subaru PSFEx constants unless visit_psf=True.
+    g_tensor = ct.hsc_chromatic_tensor("g")
+    assert g_tensor.p_see == pytest.approx(ct.HSC_G_VISIT_P_SEE)
+    assert g_tensor.dT_opt_arcsec2 == pytest.approx(ct.HSC_G_VISIT_DT_OPT_ARCSEC2)
+
+    assert ct.hsc_dlnT("g", ct.HSC_G_BLN_REF, 0.25) == pytest.approx(ct.HSC_G_OFFSET)
+    assert ct.hsc_dlnT("g", ct.HSC_G_BLN_REF, 0.25, visit_psf=True) == pytest.approx(0.0)
+    assert ct.hsc_dlnT("z", ct.HSC_Z_BLN_REF, 0.15, visit_psf=True) == pytest.approx(0.0)
+
+    # HSC FITS headers supply LST and BORE-RA/BORE-DEC without an HA card.
+    hdr = {
+        "LST": "01:36:25.802",
+        "BORE-RA": "357.658625",
+        "BORE-DEC": "38.0453333",
+        "AIRMASS": "1.14505",
+        "EXPTIME": "90.0",
+    }
+    geom = ct.exposure_geometry_from_header(hdr)
+    assert geom["ha_valid"] is True
+    assert geom["ha_deg"] == pytest.approx(26.449, abs=0.05)
+    assert geom["tan2_z"] == pytest.approx(1.14505**2 - 1.0, abs=1e-4)
+    assert np.hypot(geom["dcr_u1"], geom["dcr_u2"]) == pytest.approx(1.0, abs=1e-6)
+
+    # Merging 24b134b preserves eb_by_position=True for HSC and False for MegaCam.
+    assert pipe.hsc_nonaffine_config("g").eb_by_position is True
+    assert pipe.default_nonaffine_config().eb_by_position is False

@@ -5,8 +5,8 @@ import pytest
 
 from tael.colour_term import (
     HSC_ADC_RESIDUAL_DCR_FRACTION,
-    HSC_G_DT_OPT_ARCSEC2,
-    HSC_G_P_SEE,
+    HSC_G_VISIT_DT_OPT_ARCSEC2,
+    HSC_G_VISIT_P_SEE,
     HSC_Z_DT_OPT_ARCSEC2,
     HSC_Z_P_SEE,
 )
@@ -106,8 +106,8 @@ def test_hsc_camera_rotations_and_legendre_equivariance():
 def test_hsc_nonaffine_config_preserves_free_dcr_strength():
     cfg_g = hsc_nonaffine_config("g")
     assert cfg_g.camera is HSC
-    assert cfg_g.chromatic.phys.p_see == pytest.approx(HSC_G_P_SEE)
-    assert cfg_g.chromatic.phys.dT_opt_arcsec2 == pytest.approx(HSC_G_DT_OPT_ARCSEC2)
+    assert cfg_g.chromatic.phys.p_see == pytest.approx(HSC_G_VISIT_P_SEE)
+    assert cfg_g.chromatic.phys.dT_opt_arcsec2 == pytest.approx(HSC_G_VISIT_DT_OPT_ARCSEC2)
     assert cfg_g.chromatic.phys.c_dcr_size == pytest.approx(HSC_ADC_RESIDUAL_DCR_FRACTION)
     assert cfg_g.chromatic.phys.c_dcr_ellip == pytest.approx(HSC_ADC_RESIDUAL_DCR_FRACTION)
     assert cfg_g.use_brighter_fatter is True

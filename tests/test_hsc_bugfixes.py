@@ -145,7 +145,7 @@ def test_focal_plane_arcmin_and_evaluate_psfex_chrom_sed_on_hsc_ccds(tmp_path):
         chi2_thresh=10.0,
         chrom_sed=(b_ln, v_dcr, c_val),
     )
-    expected_dlnT = (ct.HSC_G_P_SEE + ct.HSC_G_DT_OPT_ARCSEC2 / 0.20) * db
+    expected_dlnT = (ct.HSC_G_VISIT_P_SEE + ct.HSC_G_VISIT_DT_OPT_ARCSEC2 / 0.20) * db
     c = st_chrom.shape[-1] // 2
     assert (st_chrom[0, c, c] - st_achrom[0, c, c]) == pytest.approx(
         expected_dlnT, rel=1e-5
