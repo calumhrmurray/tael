@@ -16,19 +16,20 @@ the PSF between the stars:
 adds their product to the model stamps wherever the PSF is evaluated.
 """
 
-import galsim
 import numpy as np
 from scipy.ndimage import map_coordinates
 
 from tael import psfex_reg as reg
 
-ARCMIN = 0.187 / 60  # arcmin per pixel
+ARCMIN = reg.ARCMIN_PER_PIX  # arcmin per pixel
 GRID_NX, GRID_NY = 9, 19  # nodes 0.8 arcmin apart, edges included
 
 
 def moments(stamps, masks=None):
     """Adaptive moments ``(g1, g2, T)`` of stamps in the pixel frame, NaN where
     the measurement fails."""
+    import galsim
+
     out = np.full((len(stamps), 3), np.nan)
     for i, stamp in enumerate(stamps):
         bad = None if masks is None else galsim.Image(masks[i].astype(np.int32))
@@ -46,14 +47,11 @@ def moments(stamps, masks=None):
 def points(ccd, u, v):
     """Focal-plane geometry of points at ``u, v`` in [-1, 1] on a CCD, given in
     the CCD's own frame."""
-    sign = -1.0 if reg.is_top_ccd(ccd) else 1.0
-    u, v = sign * np.asarray(u, dtype=float), sign * np.asarray(v, dtype=float)
-    cx, cy = reg.ccd_center_fp(ccd)
-    x, y = cx + u * reg.LX, cy + v * reg.LY
+    u_fp, v_fp, x, y = reg.uv_to_fp(ccd, u, v)
     return {
-        "ccd": np.full(len(u), ccd),
+        "ccd": np.full(len(u_fp), ccd),
         "xy": np.column_stack([x, y]) * ARCMIN,
-        "modes": reg.ortho_design(u, v),
+        "modes": reg.ortho_design(u_fp, v_fp),
         "poly": reg.focal_plane_poly(x, y) * reg.JOINT_FP_RMS,
     }
 

@@ -1,8 +1,8 @@
 """THE COLOUR TERM OF THE PIXEL PSF, WITHOUT JAX.
 
-The colours of an exposure's stars, from Gaia's ``BP - RP``, as r-band spectral moments
-``(b_ln, V_DCR)``, and the change of a PSF model with them, from the ``JPSF_*`` cards of
-its ``.psf`` file. ``psfex_interp`` evaluates it at the moments of each star or galaxy.
+Maps Gaia ``BP - RP`` and galaxy photometry onto r-band spectral moments
+``(b_ln, V_DCR)`` and evaluates the physical chromatic PSF shift from the
+``JPSF_*`` header cards of a ``.psf`` file.
 
 All ``b_ln`` values are expressed on the ``LAM_REF_NM = 644.20 nm`` scale
 (``b_ln = -<ln(lam / 644.20)>``) so stellar and galaxy spectral moments sit on
@@ -44,7 +44,7 @@ def _stars_near_h5(path, ra, dec, columns):
             for c in columns
         ]
 
-ARCMIN_PER_PIX: float = 0.187 / 60.0
+ARCMIN_PER_PIX: float = R.ARCMIN_PER_PIX
 LAM_REF_NM: float = 644.20
 V_DCR_REF_ARCSEC2: float = 47.86e-4
 MAUNAKEA_LAT_DEG: float = 19.825252
@@ -125,8 +125,6 @@ def _vdcr_from_bln(b_ln: np.ndarray) -> np.ndarray:
     """Map stellar ``b_ln`` directly onto ``V_DCR`` along the DESI DR1 stellar locus."""
     return np.interp(b_ln, STAR_BLN_VDCR_KNOTS, STAR_BLN_VDCR)
 
-
-FAINT_STAR_MAG_VDCR = _vdcr_from_bln(FAINT_STAR_MAG_BLN)
 
 from tael._galaxy_colour_tables import (
     GALAXY_MAG_BLN,
@@ -222,6 +220,28 @@ def _unit_xyz(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
     return np.column_stack([cdec * np.cos(ra), cdec * np.sin(ra), np.sin(dec)])
 
 
+def _interp2d_clamped(
+    x: np.ndarray,
+    y: np.ndarray,
+    x_knots: np.ndarray,
+    y_knots: np.ndarray,
+    *tables: np.ndarray,
+) -> list[np.ndarray]:
+    """Bilinear interpolation on rectilinear ``(x_knots, y_knots)`` with edge clamping."""
+    cx = np.clip(x, x_knots[0], x_knots[-1])
+    cy = np.clip(y, y_knots[0], y_knots[-1])
+    ix = np.clip(np.searchsorted(x_knots, cx, side="right") - 1, 0, len(x_knots) - 2)
+    iy = np.clip(np.searchsorted(y_knots, cy, side="right") - 1, 0, len(y_knots) - 2)
+    tx = (cx - x_knots[ix]) / (x_knots[ix + 1] - x_knots[ix])
+    ty = (cy - y_knots[iy]) / (y_knots[iy + 1] - y_knots[iy])
+    out = []
+    for tbl in tables:
+        v0 = (1.0 - ty) * tbl[ix, iy] + ty * tbl[ix, iy + 1]
+        v1 = (1.0 - ty) * tbl[ix + 1, iy] + ty * tbl[ix + 1, iy + 1]
+        out.append((1.0 - tx) * v0 + tx * v1)
+    return out
+
+
 def gaia_star_spectral_moments(
     bp_rp: np.ndarray,
     mag_r: Optional[np.ndarray] = None,
@@ -246,29 +266,10 @@ def gaia_star_spectral_moments(
         mr = None
     else:
         mr = np.asarray(mag_r, dtype=np.float64)
-        # Bright reference mag (19.0) where a Gaia-matched star has non-finite mag_r
         mr_for_has = np.where(np.isfinite(mr), mr, 19.0)
-        n_r = len(GAIA_MAG_KNOTS)
-        r_idx = np.clip(
-            np.interp(mr_for_has, GAIA_MAG_KNOTS, np.arange(n_r, dtype=np.float64)),
-            0.0,
-            n_r - 1.0,
+        (b_has,) = _interp2d_clamped(
+            col_b, mr_for_has, GAIA_BPRP_KNOTS, GAIA_MAG_KNOTS, GAIA_BPRP_MAG_BLN
         )
-        lo = np.minimum(r_idx.astype(np.int64), n_r - 2)
-        hi = lo + 1
-        frac = r_idx - lo
-        # Evaluate 1D colour interpolation on each magnitude column, then blend
-        c_idx = np.clip(
-            np.interp(col_b, GAIA_BPRP_KNOTS, np.arange(len(GAIA_BPRP_KNOTS), dtype=np.float64)),
-            0.0,
-            len(GAIA_BPRP_KNOTS) - 1.0,
-        )
-        c_lo = np.minimum(c_idx.astype(np.int64), len(GAIA_BPRP_KNOTS) - 2)
-        c_hi = c_lo + 1
-        c_f = c_idx - c_lo
-        b_lo = (1.0 - c_f) * GAIA_BPRP_MAG_BLN[c_lo, lo] + c_f * GAIA_BPRP_MAG_BLN[c_hi, lo]
-        b_hi = (1.0 - c_f) * GAIA_BPRP_MAG_BLN[c_lo, hi] + c_f * GAIA_BPRP_MAG_BLN[c_hi, hi]
-        b_has = (1.0 - frac) * b_lo + frac * b_hi
 
     b_ln = np.where(has_gaia, b_has, MEAN_STAR_BLN_644)
     v_dcr = np.where(has_gaia, _vdcr_from_bln(b_has), MEAN_STAR_VDCR)
@@ -277,7 +278,11 @@ def gaia_star_spectral_moments(
     if mr is not None:
         faint = (~has_gaia) & np.isfinite(mr) & (mr >= float(faint_mag_cut))
         if np.any(faint):
-            mr_c = np.clip(np.where(faint, mr, FAINT_STAR_MAG_KNOTS[0]), FAINT_STAR_MAG_KNOTS[0], FAINT_STAR_MAG_KNOTS[-1])
+            mr_c = np.clip(
+                np.where(faint, mr, FAINT_STAR_MAG_KNOTS[0]),
+                FAINT_STAR_MAG_KNOTS[0],
+                FAINT_STAR_MAG_KNOTS[-1],
+            )
             b_faint = np.interp(mr_c, FAINT_STAR_MAG_KNOTS, FAINT_STAR_MAG_BLN)
             b_ln = np.where(faint, b_faint, b_ln)
             v_dcr = np.where(faint, _vdcr_from_bln(b_faint), v_dcr)
@@ -389,24 +394,9 @@ def galaxy_ur_spectral_moments(
         ok_m = np.isfinite(mr) & (mr > 0.0) & (mr < 50.0)
         r0 = np.where(ok_m, mr, mu_r)
 
-    k1 = GALAXY_MAG_KNOTS
-    k2 = GALAXY_UR_COLOUR_KNOTS
-    n1, n2 = len(k1), len(k2)
-    c1 = np.clip(r0, k1[0], k1[-1])
-    c2 = np.clip(col, k2[0], k2[-1])
-    i1 = np.clip(np.searchsorted(k1, c1, side="right") - 1, 0, n1 - 2)
-    i2 = np.clip(np.searchsorted(k2, c2, side="right") - 1, 0, n2 - 2)
-    t1 = (c1 - k1[i1]) / (k1[i1 + 1] - k1[i1])
-    t2 = (c2 - k2[i2]) / (k2[i2 + 1] - k2[i2])
-
-    b0 = (1.0 - t2) * GALAXY_UR_BLN[i1, i2] + t2 * GALAXY_UR_BLN[i1, i2 + 1]
-    b1 = (1.0 - t2) * GALAXY_UR_BLN[i1 + 1, i2] + t2 * GALAXY_UR_BLN[i1 + 1, i2 + 1]
-    b_ur = (1.0 - t1) * b0 + t1 * b1
-
-    v0 = (1.0 - t2) * GALAXY_UR_VDCR[i1, i2] + t2 * GALAXY_UR_VDCR[i1, i2 + 1]
-    v1 = (1.0 - t2) * GALAXY_UR_VDCR[i1 + 1, i2] + t2 * GALAXY_UR_VDCR[i1 + 1, i2 + 1]
-    v_ur = (1.0 - t1) * v0 + t1 * v1
-
+    b_ur, v_ur = _interp2d_clamped(
+        r0, col, GALAXY_MAG_KNOTS, GALAXY_UR_COLOUR_KNOTS, GALAXY_UR_BLN, GALAXY_UR_VDCR
+    )
     return np.where(ok_f, b_ur, fb_b), np.where(ok_f, v_ur, fb_v)
 
 
@@ -489,11 +479,7 @@ def load_exposure_gaia_colours(
 
 def focal_plane_arcmin(ccd: int, pos_ccd: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Map CCD pixel positions ``(N, 2)`` to sky-aligned focal-plane ``(xa, ya)`` [arcmin]."""
-    u_loc, v_loc = R.ccd_coordinates(np.asarray(pos_ccd, dtype=np.float64))
-    sign = -1.0 if R.is_top_ccd(int(ccd)) else 1.0
-    cx, cy = R.ccd_center_fp(int(ccd))
-    fx = cx + (sign * u_loc) * R.LX
-    fy = cy + (sign * v_loc) * R.LY
+    _, _, fx, fy = R.ccd_to_fp(int(ccd), pos_ccd)
     return fx * ARCMIN_PER_PIX, fy * ARCMIN_PER_PIX
 
 
@@ -546,6 +532,20 @@ def observing_geometry(
     )
 
 
+def _parse_header_angle(hdr, keys: tuple[str, ...], *, allow_hours: bool = False) -> Optional[float]:
+    for key in keys:
+        raw = hdr.get(key, None)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        try:
+            val = parse_sexagesimal(raw, is_hours=allow_hours and isinstance(raw, str) and ":" in raw)
+            if math.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def exposure_geometry_from_header(hdr, *, lat_deg: float = MAUNAKEA_LAT_DEG) -> dict[str, float]:
     """Extract observing geometry from a MegaCam FITS header.
 
@@ -553,43 +553,15 @@ def exposure_geometry_from_header(hdr, *, lat_deg: float = MAUNAKEA_LAT_DEG) -> 
     (zero directional DCR ellipticity rather than assuming a meridian angle) while
     still computing ``tan2_z`` from ``AIRMASS`` when available.
     """
-    ha_raw = hdr.get("HA", hdr.get("OBJCTHA", None))
-    has_ha = ha_raw is not None and (not isinstance(ha_raw, str) or bool(ha_raw.strip()))
-    ha_deg = 0.0
-    if has_ha:
-        try:
-            ha_deg = parse_sexagesimal(ha_raw, is_hours=isinstance(ha_raw, str) and ":" in ha_raw)
-            if not math.isfinite(ha_deg):
-                has_ha = False
-                ha_deg = 0.0
-        except (TypeError, ValueError):
-            has_ha = False
-            ha_deg = 0.0
-
-    dec_raw = hdr.get("DEC", hdr.get("DEC_DEG", 45.0))
-    ra_raw = hdr.get("RA", hdr.get("RA_DEG", 0.0))
-    try:
-        dec_deg = parse_sexagesimal(dec_raw, is_hours=False)
-        if not math.isfinite(dec_deg):
-            dec_deg = 45.0
-    except (TypeError, ValueError):
-        dec_deg = 45.0
-    try:
-        ra_deg = parse_sexagesimal(ra_raw, is_hours=isinstance(ra_raw, str) and ":" in ra_raw)
-        if not math.isfinite(ra_deg):
-            ra_deg = 0.0
-    except (TypeError, ValueError):
-        ra_deg = 0.0
-
-    airmass_raw = hdr.get("AIRMASS", None)
-    airmass_val: Optional[float] = None
-    if airmass_raw is not None and (not isinstance(airmass_raw, str) or bool(airmass_raw.strip())):
-        try:
-            am_f = float(airmass_raw)
-            if math.isfinite(am_f) and am_f >= 1.0:
-                airmass_val = am_f
-        except (TypeError, ValueError):
-            airmass_val = None
+    ha_opt = _parse_header_angle(hdr, ("HA", "OBJCTHA"), allow_hours=True)
+    has_ha = ha_opt is not None
+    ha_deg = ha_opt if has_ha else 0.0
+    dec_deg = _parse_header_angle(hdr, ("DEC", "DEC_DEG"))
+    dec_deg = 45.0 if dec_deg is None else dec_deg
+    ra_deg = _parse_header_angle(hdr, ("RA", "RA_DEG"), allow_hours=True)
+    ra_deg = 0.0 if ra_deg is None else ra_deg
+    am = _parse_header_angle(hdr, ("AIRMASS",))
+    airmass_val = am if (am is not None and am >= 1.0) else None
 
     g = observing_geometry(ha_deg, dec_deg, airmass=airmass_val, lat_deg=lat_deg)
     if not has_ha:

@@ -22,19 +22,14 @@ model in spectral-moment space ``(b_ln, V_DCR)``:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import functools
 import math
 from typing import Optional
 
-import jax.numpy as jnp
 import numpy as np
 
-from tael.render import (
-    jax_adaptive_moments,
-    render_lanczos_batch,
-)
 from tael.colour_term import (
     LAM_REF_NM as LAM_REF_NM,
-    MAUNAKEA_LAT_DEG as MAUNAKEA_LAT_DEG,
     MEAN_STAR_BLN_644 as REF_BLN_MEAN_PSF_STAR,  # noqa: F401
     MEAN_STAR_VDCR as REF_VDCR_MEAN_PSF_STAR,  # noqa: F401
     MEGACAM_CALIBRATED as MEGACAM_CALIBRATED,
@@ -42,11 +37,9 @@ from tael.colour_term import (
     V_DCR_REF_ARCSEC2 as V_DCR_REF_ARCSEC2,
     exposure_geometry_from_header as exposure_geometry_from_header,
     observing_geometry as observing_geometry,
-    parse_sexagesimal as parse_sexagesimal,
     predict_physical_chromatic_moments as predict_physical_chromatic_moments,
 )
-
-ARCMIN: float = 0.187 / 60.0
+from tael.psfex_reg import PIXEL_SCALE_ARCSEC
 
 # CFHT / Maunakea site constants
 MAUNAKEA_PRESSURE_KPA: float = 61.5
@@ -166,7 +159,8 @@ def spectral_moments_from_sed(
     return dict(lam_eff_nm=lam_eff, b_ln=b_ln, dcr_mean_45=dcr_mean, v_dcr_45=v_dcr)
 
 
-def _precompute_powerlaw_lut():
+@functools.cache
+def _powerlaw_lut():
     betas = np.linspace(-6.0, 12.0, 361)
     lam_g = MEGACAM_R_LAM_NM
     tr_g = MEGACAM_R_TRANS
@@ -190,17 +184,15 @@ def _precompute_powerlaw_lut():
     return betas, lam_eff, b_ln, dcr_m, v_dcr
 
 
-_PL_BETAS, _PL_LAM, _PL_BLN, _PL_DCRM, _PL_VDCR = _precompute_powerlaw_lut()
-
-
 def spectral_moments_from_beta(beta: np.ndarray | float) -> dict[str, np.ndarray]:
     """Evaluate exact MegaCam r-band moments for power-law SED ``f_lam ~ lam^beta``."""
-    b = np.clip(np.asarray(beta, dtype=np.float64), _PL_BETAS[0], _PL_BETAS[-1])
+    betas, lam_eff, b_ln, dcr_m, v_dcr = _powerlaw_lut()
+    b = np.clip(np.asarray(beta, dtype=np.float64), betas[0], betas[-1])
     return dict(
-        lam_eff_nm=np.interp(b, _PL_BETAS, _PL_LAM),
-        b_ln=np.interp(b, _PL_BETAS, _PL_BLN),
-        dcr_mean_45=np.interp(b, _PL_BETAS, _PL_DCRM),
-        v_dcr_45=np.interp(b, _PL_BETAS, _PL_VDCR),
+        lam_eff_nm=np.interp(b, betas, lam_eff),
+        b_ln=np.interp(b, betas, b_ln),
+        dcr_mean_45=np.interp(b, betas, dcr_m),
+        v_dcr_45=np.interp(b, betas, v_dcr),
     )
 
 
@@ -243,6 +235,9 @@ def resolve_exposure_chromatic(
 
     geom = exp.obs_geom or {}
     if T_psf_arcsec2 is None:
+        import jax.numpy as jnp
+        from tael.render import jax_adaptive_moments, render_lanczos_batch
+
         mean_nat = render_lanczos_batch(
             jnp.asarray(mean_model, dtype=jnp.float64)[None],
             jnp.zeros((1, 2), dtype=jnp.float64),
@@ -251,7 +246,7 @@ def resolve_exposure_chromatic(
             int(lanczos_a),
         )
         _, _, T_px = jax_adaptive_moments(mean_nat)
-        T_psf = max(float(T_px[0]) * (0.187**2), 0.03)
+        T_psf = max(float(T_px[0]) * (PIXEL_SCALE_ARCSEC**2), 0.03)
     else:
         T_psf = max(float(T_psf_arcsec2), 0.03)
     at = dict(

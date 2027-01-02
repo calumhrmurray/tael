@@ -32,7 +32,7 @@ from scipy.linalg import solve_triangular
 
 from tael import psfex_reg as reg
 
-ARCMIN = 0.187 / 60.0  # arcmin per MegaCam pixel
+ARCMIN = reg.ARCMIN_PER_PIX  # arcmin per MegaCam pixel
 STAR_FIT_HDU = "STAR_FIT"
 # (N, 3) image: XWIN_IMAGE, YWIN_IMAGE and leftover sky [ADU] of each star of the CCD.
 STAR_SKY_HDU = "STAR_SKY"
@@ -158,17 +158,15 @@ def write_star_fit(
 
 def read_star_fit_header(header: fits.Header) -> dict:
     """Parse kernel metadata from a ``STAR_FIT`` FITS header."""
-    p_shape = np.array([float(header[f"SF_PS{i}"]) for i in range(7)], dtype=np.float64)
-    p_size = np.array([float(header[f"SF_PT{i}"]) for i in range(7)], dtype=np.float64)
-    return {
-        "kernel": str(header["SF_KERN"]).strip(),
-        "p_shape": p_shape,
-        "p_size": p_size,
-        "has_reserve": bool(header.get("SF_RSV", True)),
-        "n_stars": int(header.get("SF_NSTAR", 0)),
-        "eps": float(header.get("SF_EPS", 1.0)),
-        "t_ref": float(header.get("SF_TREF", np.nan)),
-    }
+    return make_kernel_meta(
+        kernel=str(header["SF_KERN"]).strip(),
+        p_shape=[float(header[f"SF_PS{i}"]) for i in range(7)],
+        p_size=[float(header[f"SF_PT{i}"]) for i in range(7)],
+        has_reserve=bool(header.get("SF_RSV", True)),
+        n_stars=int(header.get("SF_NSTAR", 0)),
+        eps=float(header.get("SF_EPS", 1.0)),
+        t_ref=float(header.get("SF_TREF", np.nan)),
+    )
 
 
 def kernel_meta_from_hdf5_attrs(attrs: Mapping) -> dict:
@@ -176,15 +174,15 @@ def kernel_meta_from_hdf5_attrs(attrs: Mapping) -> dict:
     kernel = attrs["sf_kernel"]
     if isinstance(kernel, bytes):
         kernel = kernel.decode("utf-8")
-    return {
-        "kernel": str(kernel),
-        "p_shape": np.asarray(attrs["sf_p_shape"], dtype=np.float64),
-        "p_size": np.asarray(attrs["sf_p_size"], dtype=np.float64),
-        "has_reserve": bool(attrs.get("sf_has_reserve", True)),
-        "n_stars": int(attrs.get("sf_n_stars", 0)),
-        "eps": float(attrs.get("sf_eps", 1.0)),
-        "t_ref": float(attrs.get("sf_t_ref", np.nan)),
-    }
+    return make_kernel_meta(
+        kernel=kernel,
+        p_shape=attrs["sf_p_shape"],
+        p_size=attrs["sf_p_size"],
+        has_reserve=attrs.get("sf_has_reserve", True),
+        n_stars=attrs.get("sf_n_stars", 0),
+        eps=attrs.get("sf_eps", 1.0),
+        t_ref=attrs.get("sf_t_ref", np.nan),
+    )
 
 
 def read_star_fit_exposure(
@@ -343,17 +341,9 @@ def rebuild_exposure_precision(
         return np.empty((3, 0, 0), dtype=np.float64), np.empty((3, 0), dtype=np.float64)
 
     pos = np.column_stack([stars["X"], stars["Y"]]).astype(np.float64)
-    u_loc, v_loc = reg.ccd_coordinates(pos)
-    top = np.fromiter((reg.is_top_ccd(int(c)) for c in ccd), dtype=bool, count=n)
-    sign = np.where(top, -1.0, 1.0)
-    u_fp = sign * u_loc
-    v_fp = sign * v_loc
-    centers = np.array([reg.ccd_center_fp(int(c)) for c in ccd], dtype=np.float64)
-    fx = centers[:, 0] + u_fp * reg.LX
-    fy = centers[:, 1] + v_fp * reg.LY
+    u_fp, v_fp, fx, fy = reg.ccd_to_fp(ccd, pos)
     xy = np.column_stack([fx, fy]) * ARCMIN
     modes = reg.ortho_design(u_fp, v_fp)
-
     poly = reg.focal_plane_poly(fx, fy) * reg.JOINT_FP_RMS
 
     kernel = str(kernel_meta["kernel"])
@@ -426,9 +416,6 @@ def load_exposure_fit(
     units using ``cat_t_star`` (falling back to ``SF_TREF``).
     """
     from scipy.spatial import cKDTree
-
-    if "sf_kernel" in kernel_meta and "kernel" not in kernel_meta:
-        kernel_meta = kernel_meta_from_hdf5_attrs(kernel_meta)
 
     ra = np.asarray(stars["RA"], dtype=np.float64)
     dec = np.asarray(stars["DEC"], dtype=np.float64)

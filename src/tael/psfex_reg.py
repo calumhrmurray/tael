@@ -21,6 +21,8 @@ XC = 1024.5
 LX = 1024.0
 YC = 2306.5
 LY = 2306.0
+PIXEL_SCALE_ARCSEC = 0.187
+ARCMIN_PER_PIX = PIXEL_SCALE_ARCSEC / 60.0
 
 _UV_NODES = np.array(
     [
@@ -103,6 +105,35 @@ def ccd_center_fp(ccd):
     return xs + XC, ys + YC
 
 
+_CCD_CENTERS_FP = np.array([ccd_center_fp(c) for c in range(40)], dtype=np.float64)
+
+
+def uv_to_fp(ccd, u_loc, v_loc):
+    """Map CCD-local ``(u_loc, v_loc)`` in ``[-1, 1]`` to sky-aligned ``(u_fp, v_fp, fx, fy)``.
+
+    Accepts either a scalar CCD id or an array of CCD ids matching ``u_loc``/``v_loc``.
+    """
+    u = np.asarray(u_loc, dtype=np.float64)
+    v = np.asarray(v_loc, dtype=np.float64)
+    if np.ndim(ccd) == 0:
+        c = int(ccd)
+        sign = -1.0 if is_top_ccd(c) else 1.0
+        cx, cy = ccd_center_fp(c)
+    else:
+        c = np.asarray(ccd, dtype=np.int32)
+        sign = np.where((c < 18) | (c == 36) | (c == 37), -1.0, 1.0)
+        centers = _CCD_CENTERS_FP[c]
+        cx, cy = centers[:, 0], centers[:, 1]
+    u_fp, v_fp = sign * u, sign * v
+    return u_fp, v_fp, cx + u_fp * LX, cy + v_fp * LY
+
+
+def ccd_to_fp(ccd, pos):
+    """Map CCD pixel positions ``(n, 2)`` to sky-aligned ``(u_fp, v_fp, fx, fy)``."""
+    u_loc, v_loc = ccd_coordinates(np.asarray(pos, dtype=np.float64))
+    return uv_to_fp(ccd, u_loc, v_loc)
+
+
 def local_to_global(basis, ccd):
     """Rotate local Legendre basis (6, ny, nx) into sky-aligned focal-plane frame."""
     if not is_top_ccd(ccd):
@@ -127,4 +158,7 @@ def focal_plane_poly(x, y):
 
 def _ccd_id_from_path(path):
     """The CCD number of ``...-<exp>-<ccd>.<ext>``."""
-    return int(re.search(r"-(\d+)\.[^.]+$", os.path.basename(path)).group(1))
+    m = re.search(r"-(\d+)\.[^.]+$", os.path.basename(path))
+    if m is None:
+        raise ValueError(f"Cannot parse CCD id from {path!r}")
+    return int(m.group(1))

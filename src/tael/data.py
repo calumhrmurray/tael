@@ -6,7 +6,7 @@ negated), so every spin-0/1/2/3/4 pixel mode, PCA wing residual, and optical
 aberration is continuous across the full 40-CCD focal plane.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 import io
 import re
 import tarfile
@@ -21,7 +21,7 @@ from tael.evaluate import (
 )
 from tael import psfex_reg as R
 
-ARCMIN = 0.187 / 60.0  # arcmin per MegaCam pixel
+ARCMIN = R.ARCMIN_PER_PIX  # arcmin per MegaCam pixel
 DEFAULT_MAX_STARS_PER_CCD = 200
 CERTAIN, UNSURE = 0, 2  # GAIA_BINARY of a certain single star, and of one that Gaia cannot show to be single
 
@@ -77,42 +77,12 @@ class ExposureData:
     def slice(self, mask: np.ndarray) -> "ExposureData":
         """Return a new ExposureData containing only the stars selected by ``mask``."""
         m = np.asarray(mask)
-        return ExposureData(
-            eid=self.eid,
-            vignets=self.vignets[m],
-            masks=self.masks[m],
-            sky_std=self.sky_std[m],
-            gain=self.gain[m],
-            offsets_fp=self.offsets_fp[m],
-            pos_ccd=self.pos_ccd[m],
-            u_fp=self.u_fp[m],
-            v_fp=self.v_fp[m],
-            fx=self.fx[m],
-            fy=self.fy[m],
-            xa=self.xa[m],
-            ya=self.ya[m],
-            ccd=self.ccd[m],
-            reserve=self.reserve[m],
-            acc=self.acc[m],
-            snr=self.snr[m],
-            mag=self.mag[m],
-            ra=self.ra[m],
-            dec=self.dec[m],
-            obs_geom=dict(self.obs_geom),
-            b_ln=None if self.b_ln is None else self.b_ln[m],
-            v_dcr_45=None if self.v_dcr_45 is None else self.v_dcr_45[m],
-            chrom_valid=None if self.chrom_valid is None else self.chrom_valid[m],
-            external_reserve_ccds=self.external_reserve_ccds,
-            single=None if self.single is None else self.single[m],
-            sky=None if self.sky is None else self.sky[m],
-        )
-
-
-def _ccd_id(name: str) -> int:
-    m = re.search(r"-(\d+)\.[^.]+$", name)
-    if m is None:
-        raise ValueError(f"Cannot parse CCD id from {name!r}")
-    return int(m.group(1))
+        updates = {
+            f.name: (val[m] if isinstance(val, np.ndarray) else dict(val))
+            for f in fields(self)
+            if isinstance(val := getattr(self, f.name), (np.ndarray, dict))
+        }
+        return replace(self, **updates)
 
 
 def _exp_id(name: str) -> int:
@@ -167,7 +137,7 @@ def _vignet_valid_mask(
 
 def read_star_fits(source: str | Path | bytes, flag: int = CERTAIN) -> Optional[dict]:
     """Read one CCD's star FITS_LDAC catalogue from a path or raw bytes: the stars whose ``GAIA_BINARY`` is ``flag``."""
-    from tael.chromatic import exposure_geometry_from_header
+    from tael.colour_term import exposure_geometry_from_header
 
     opener = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
     with fits.open(opener) as hdul:
@@ -211,8 +181,6 @@ def _append_ccd_rows(
     ccd_sky = _robust_sky_std(tr["vig"], tr_valid)
 
     top = R.is_top_ccd(c)
-    sign = -1.0 if top else 1.0
-    cx, cy = R.ccd_center_fp(c)
 
     for is_res, single, block in ((False, True, tr), (True, True, te), (False, False, unsure)):
         if block is None:
@@ -228,11 +196,7 @@ def _append_ccd_rows(
         else:
             off_fp = off_ccd.copy()
 
-        u_loc, v_loc = R.ccd_coordinates(block["pos"])
-        u_fp = sign * u_loc
-        v_fp = sign * v_loc
-        fx = cx + u_fp * R.LX
-        fy = cy + v_fp * R.LY
+        u_fp, v_fp, fx, fy = R.ccd_to_fp(c, block["pos"])
 
         rows.append(
             dict(
@@ -332,7 +296,7 @@ def load_exposure_from_tar(tar_path: str | Path) -> ExposureData:
         for member in tf.getmembers():
             name = re.match(r"star_split_ratio_(90|10)-.*\.fits$", Path(member.name).name)
             if name:
-                split[name.group(1)][_ccd_id(name.group(0))] = tf.extractfile(member).read()
+                split[name.group(1)][R._ccd_id_from_path(name.group(0))] = tf.extractfile(member).read()
     return _assemble_exposure(_exp_id(tar_path.name), split["90"], split["10"])
 
 
@@ -340,14 +304,14 @@ def load_exposure_from_files(
     train_paths: Sequence[str | Path],
     reserve_paths: Sequence[str | Path],
 ) -> ExposureData:
-    """Load an exposure from ShapePipe's per-CCD file paths."""
+    """Load an exposure from per-CCD training and reserve star catalogue paths."""
     exposures = {_exp_id(Path(p).name) for p in train_paths} or {0}
     if len(exposures) > 1:
         raise ValueError(f"One exposure at a time, got the stars of {sorted(exposures)}")
     return _assemble_exposure(
         exposures.pop(),
-        {_ccd_id(Path(p).name): Path(p) for p in train_paths},
-        {_ccd_id(Path(p).name): Path(p) for p in reserve_paths},
+        {R._ccd_id_from_path(str(p)): Path(p) for p in train_paths},
+        {R._ccd_id_from_path(str(p)): Path(p) for p in reserve_paths},
         max_stars_per_ccd=DEFAULT_MAX_STARS_PER_CCD,
     )
 

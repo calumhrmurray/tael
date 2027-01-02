@@ -33,6 +33,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
+from tael.colour_term import _unit_xyz as unit
 from tael.data import load_exposure
 from tael.pipeline import default_nonaffine_config
 from tael.render import (
@@ -52,14 +53,6 @@ N_FOLDS = 10
 ARCMIN = np.pi / 180 / 60
 EDGES = np.array([0.3, 1.0, 2.5, 5.0, 10.0, 20.0])  # separation [arcmin]
 RHO = ("rho_1", "rho_2", "rho_3", "rho_4", "rho_5")
-
-
-def unit(ra, dec):
-    """Unit vectors of sky positions in degrees."""
-    ra, dec = np.radians(ra), np.radians(dec)
-    return np.column_stack(
-        [np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)]
-    )
 
 
 def sky_folds(positions, n_folds=N_FOLDS, match=1.5, seed=2026):
