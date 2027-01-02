@@ -56,11 +56,6 @@ def _lanczos(x, a=3):
     return np.where(np.abs(x) < a, np.sinc(x) * np.sinc(x / a), 0.0)
 
 
-def _lanczos3(x):
-    """Lanczos-3 kernel, as PSFEx's ``INTERPF`` (``vignet.h``)."""
-    return _lanczos(x, a=3)
-
-
 def _resample_matrix(n_model, n_native, sampling, offset, a=3):
     """Separable Lanczos-a resampling matrix, native rows x model columns.
 
@@ -118,49 +113,13 @@ def _lanczos_matrices_nb(offsets_1d, n_native, n_model, sampling, a):
 
 
 def native_psf_stamps(psfs, sampling, offsets=None, lanczos_a=3):
-    """Native-Pixel PSF Stamps.
+    """Render oversampled PSF model stamps onto the native pixel grid.
 
-    Render PSFEx model stamps on the native pixel grid.
-
-    @sc [decision:star_selection_psf.psf_rendering]
-    A PSFEx model (``PSF_MASK`` combined over its basis) is a grid of the
-    effective (pixel-convolved) PSF, ``sampling`` native pixels apart,
-    centred on grid index ``n // 2``, with values in native-pixel units: the
-    grid sums to about ``1 / sampling**2``. PSFEx fits that grid by resampling
-    it onto each training star's vignet (``psf_refine``, ``vignet_resample``),
-    so the image of a star the model predicts is that resampling. This
-    function applies it with separable Lanczos-``lanczos_a`` (default 3,
-    matching PSFEx; 7 for ``rung2_nonaffine`` models via ``JPSF_LA``),
-    weights normalised to unit sum per output pixel, the model centre
-    ``n_model // 2`` placed on the native stamp centre ``n_native // 2``
-    shifted by ``offset``. A native stamp therefore carries the model's flux
-    in native pixels (about 1), and no pixel response is applied: the model
-    already is the effective PSF.
-
-    The native stamp is ``n_native x n_native`` with ``n_native`` the odd
-    integer ``int(n_model * sampling) | 1``: 51 for a 51-pixel model at unit
-    sampling and for a 101-pixel model at sampling 0.5.
-
-    At ``sampling == 1`` with no offsets the model grid already is the native
-    stamp and is returned unchanged.
-
-    Parameters
-    ----------
-    psfs : numpy.ndarray
-        Model-grid stamps, ``(N, n_model, n_model)``.
-    sampling : float
-        Model pixel size in native pixels (the ``.psf`` ``PSF_SAMP``).
-    offsets : numpy.ndarray, optional
-        ``(N, 2)`` sub-pixel ``(dx, dy)`` of each PSF centre from the native
-        stamp centre, in native pixels. ``None`` centres every stamp.
-    lanczos_a : int, optional
-        Lanczos kernel half-width ``a`` (default 3).
-
-    Returns
-    -------
-    numpy.ndarray
-        Native stamps, ``(N, n_native, n_native)``.
-
+    Applies separable Lanczos-``lanczos_a`` resampling (normalized to unit sum per
+    output pixel), placing model center ``n_model // 2`` at native center
+    ``n_native // 2`` shifted by ``offsets``. Output width is the odd integer
+    ``int(n_model * sampling) | 1``. At ``sampling == 1`` with no offsets the
+    input array is returned unchanged.
     """
     if sampling == 1 and offsets is None:
         return psfs
@@ -209,18 +168,11 @@ def _eval_star_field(grids, stamps, header, filename, pos, slot=GALAXY_SLOT):
 
 
 def star_field_stamps(hdu_list, pos, slot=GALAXY_SLOT):
-    """Star-field correction to the model stamps at ``pos``, ``(n, n_model,
-    n_model)``.
+    """Star-field correction to the model stamps at ``pos``, ``(n, n_model, n_model)``.
 
-    The ``.psf`` file holds the correction to the model's ``(g1, g2, ln T)`` on
-    a grid (``STAR_FIELD``, one ``slot`` per ``*_SLOT`` constant) and
-    the stamp's derivatives with respect to them (``STAR_FIELD_STAMPS``); see
-    :mod:`~tael.star_field`.
-
-    A given model (``SP_GIVEN_PSF_DIR``) may hold only slots 0 and 1, or 0 to 2.
-    Slots 2 and 3 are slots 0 and 1 at another flux, so a model without flux
-    dependence is read from those; one with it raises
-    :class:`MissingStarFieldSlot`.
+    Reads ``STAR_FIELD`` and ``STAR_FIELD_STAMPS`` from ``hdu_list``. For flux-independent
+    models holding only slots 0–1, slots 2–3 map to slots 0–1; flux-dependent models
+    missing the requested slot raise :class:`MissingStarFieldSlot`.
     """
     return _eval_star_field(
         hdu_list["STAR_FIELD"].data,
@@ -253,34 +205,10 @@ def without_star_sky(vignets, pos, dotpsf_path):
 
 
 def sextractor_vignet_offsets(pos, barycentre):
-    """SExtractor VIGNET Offsets.
+    """Sub-pixel ``(dx, dy)`` offset of 1-indexed ``pos`` from each SExtractor ``VIGNET`` center.
 
-    Sub-pixel offset of each position from the centre of its SExtractor
-    ``VIGNET``.
-
-    SExtractor cuts ``VIGNET`` around the 0-indexed pixel
-    ``int(mx + 0.49999)``, where ``mx = X_IMAGE - 1`` is the isophotal
-    barycentre, and places that pixel at stamp index ``w // 2``. The
-    windowed centroid ``XWIN_IMAGE`` can round to a different pixel than
-    ``X_IMAGE``, so the offset is measured from the ``X_IMAGE`` pixel.
-    Measured on SExtractor 2.25 VIGNETs (shapepipe#989): this convention
-    places the HSM centroid of 268 bright stars within 0.03 px of
-    ``XWIN_IMAGE``, while rounding ``XWIN_IMAGE`` misplaces 28 of them by a
-    whole pixel.
-
-    Parameters
-    ----------
-    pos : numpy.ndarray
-        ``(N, 2)`` 1-indexed image positions the PSF is evaluated at
-        (``XWIN_IMAGE``, ``YWIN_IMAGE``).
-    barycentre : numpy.ndarray
-        ``(N, 2)`` 1-indexed ``X_IMAGE``, ``Y_IMAGE``.
-
-    Returns
-    -------
-    numpy.ndarray
-        ``(N, 2)`` ``(dx, dy)`` offsets in pixels.
-
+    SExtractor centers each ``VIGNET`` on 0-indexed pixel ``int(barycentre - 1 + 0.49999)``
+    at stamp index ``w // 2``.
     """
     centre_pixel = np.floor(barycentre - 1 + 0.49999)
     return pos - 1 - centre_pixel
@@ -344,16 +272,62 @@ def local_wcs_list(wcs, positions):
     ]
 
 
-_MGRID_CACHE = {}
-
-
+@functools.lru_cache(maxsize=16)
 def _cached_mgrid_1based(ny, nx):
-    key = (ny, nx)
-    val = _MGRID_CACHE.get(key)
-    if val is None:
-        val = np.mgrid[:ny, :nx] + 1.0
-        _MGRID_CACHE[key] = val
-    return val
+    return np.mgrid[:ny, :nx] + 1.0
+
+
+def _whitened_fourth_moments(stamps, e1, e2, sigma, cx, cy, wcs_list=None, badpix=None):
+    """Vectorized spin-2 fourth moments ``(M40 - M04, 2*(M13 + M31))`` in the measurement frame.
+
+    Whitens each stamp by the symmetric square root of the inverse adaptive
+    second-moment matrix ``M`` built from ``(e1, e2, sigma)``, in world
+    coordinates when ``wcs_list`` is given or pixel coordinates otherwise.
+    """
+    ny, nx = stamps.shape[1], stamps.shape[2]
+    y_grid, x_grid = _cached_mgrid_1based(ny, nx)
+    c = (1.0 + e1) / (1.0 - e1)
+    m11 = np.sqrt(sigma**4 / (c - 0.25 * e2 * e2 * (1.0 + c) ** 2))
+    m00 = c * m11
+    m01 = 0.5 * e2 * (m00 + m11)
+
+    det = m00 * m11 - m01 * m01
+    inv_a, inv_d, inv_b = m11 / det, m00 / det, -m01 / det
+    s = np.sqrt(1.0 / det)
+    norm_s = np.sqrt(inv_a + inv_d + 2.0 * s)
+    s00 = (inv_a + s) / norm_s
+    s01 = inv_b / norm_s
+    s11 = (inv_d + s) / norm_s
+
+    if wcs_list is not None:
+        dx_grid = x_grid - 0.5 * (nx + 1)
+        dy_grid = y_grid - 0.5 * (ny + 1)
+        jacs = np.array([w.jacobian().getMatrix() for w in wcs_list], dtype=float)
+        u = (
+            jacs[:, 0, 0, None, None] * dx_grid[None]
+            + jacs[:, 0, 1, None, None] * dy_grid[None]
+            - cx[:, None, None]
+        )
+        v = (
+            jacs[:, 1, 0, None, None] * dx_grid[None]
+            + jacs[:, 1, 1, None, None] * dy_grid[None]
+            - cy[:, None, None]
+        )
+    else:
+        u = x_grid[None] - cx[:, None, None]
+        v = y_grid[None] - cy[:, None, None]
+
+    std_x = s00[:, None, None] * u + s01[:, None, None] * v
+    std_y = s01[:, None, None] * u + s11[:, None, None] * v
+    sx2 = std_x * std_x
+    sy2 = std_y * std_y
+    iw = np.exp(-0.5 * (sx2 + sy2)) * stamps
+    if badpix is not None:
+        iw = np.where(badpix, 0.0, iw)
+    iw_norm = np.sum(iw, axis=(1, 2))
+    m4_1 = np.sum(iw * (sx2 * sx2 - sy2 * sy2), axis=(1, 2)) / iw_norm
+    m4_2 = 2.0 * np.sum(iw * (std_x * std_y * (sy2 + sx2)), axis=(1, 2)) / iw_norm
+    return m4_1, m4_2
 
 
 def compute_psf_shapes_batch(
@@ -397,11 +371,8 @@ def compute_psf_shapes_batch(
         psf_moms.append(m)
 
     ny, nx = stamps.shape[1], stamps.shape[2]
-    y_grid, x_grid = _cached_mgrid_1based(ny, nx)
     x0 = 0.5 * (nx + 1)
     y0 = 0.5 * (ny + 1)
-    dx_grid = x_grid - x0
-    dy_grid = y_grid - y0
 
     out = np.zeros((n_obj, len(_HSM_ROW)), dtype=float)
     cx_off = np.full(n_obj, np.nan, dtype=float)
@@ -431,62 +402,18 @@ def compute_psf_shapes_batch(
     for start in range(0, len(valid_arr), chunk):
         idx_sub = valid_arr[start : start + chunk]
         m_sub = [psf_moms[i] for i in idx_sub]
-        e1 = np.fromiter((m.observed_shape.e1 for m in m_sub), float, len(m_sub))
-        e2 = np.fromiter((m.observed_shape.e2 for m in m_sub), float, len(m_sub))
-        sigma4 = np.fromiter((m.moments_sigma for m in m_sub), float, len(m_sub)) ** 4
-        cx = np.fromiter((m.moments_centroid.x for m in m_sub), float, len(m_sub))
-        cy = np.fromiter((m.moments_centroid.y for m in m_sub), float, len(m_sub))
-
-        c = (1.0 + e1) / (1.0 - e1)
-        m11 = np.sqrt(sigma4 / (c - 0.25 * e2 * e2 * (1.0 + c) ** 2))
-        m00 = c * m11
-        m01 = 0.5 * e2 * (m00 + m11)
-
-        det = m00 * m11 - m01 * m01
-        inv_a = m11 / det
-        inv_d = m00 / det
-        inv_b = -m01 / det
-        s = np.sqrt(1.0 / det)
-        norm_s = np.sqrt(inv_a + inv_d + 2.0 * s)
-        s00 = (inv_a + s) / norm_s
-        s01 = inv_b / norm_s
-        s11 = (inv_d + s) / norm_s
-
-        if wcs_list is not None:
-            jacs = np.array(
-                [wcs_list[i].jacobian().getMatrix() for i in idx_sub],
-                dtype=float,
-            )
-            u = (
-                jacs[:, 0, 0, None, None] * dx_grid[None]
-                + jacs[:, 0, 1, None, None] * dy_grid[None]
-                - cx[:, None, None]
-            )
-            v = (
-                jacs[:, 1, 0, None, None] * dx_grid[None]
-                + jacs[:, 1, 1, None, None] * dy_grid[None]
-                - cy[:, None, None]
-            )
-        else:
-            u = x_grid[None] - cx[:, None, None]
-            v = y_grid[None] - cy[:, None, None]
-
-        std_x = s00[:, None, None] * u + s01[:, None, None] * v
-        std_y = s01[:, None, None] * u + s11[:, None, None] * v
-        sx2 = std_x * std_x
-        sy2 = std_y * std_y
-        iw = np.exp(-0.5 * (sx2 + sy2)) * stamps[idx_sub]
-        if badpix_arr is not None:
-            iw = np.where(badpix_arr[idx_sub], 0.0, iw)
-        iw_norm = np.sum(iw, axis=(1, 2))
-        m40_m04 = np.sum(iw * (sx2 * sx2 - sy2 * sy2), axis=(1, 2)) / iw_norm
-        m13_m31 = (
-            2.0
-            * np.sum(iw * (std_x * std_y * (sy2 + sx2)), axis=(1, 2))
-            / iw_norm
+        m4_1, m4_2 = _whitened_fourth_moments(
+            stamps[idx_sub],
+            np.fromiter((m.observed_shape.e1 for m in m_sub), float, len(m_sub)),
+            np.fromiter((m.observed_shape.e2 for m in m_sub), float, len(m_sub)),
+            np.fromiter((m.moments_sigma for m in m_sub), float, len(m_sub)),
+            np.fromiter((m.moments_centroid.x for m in m_sub), float, len(m_sub)),
+            np.fromiter((m.moments_centroid.y for m in m_sub), float, len(m_sub)),
+            None if wcs_list is None else [wcs_list[i] for i in idx_sub],
+            None if badpix_arr is None else badpix_arr[idx_sub],
         )
-        out[idx_sub, 4] = m40_m04
-        out[idx_sub, 5] = m13_m31
+        out[idx_sub, 4] = m4_1
+        out[idx_sub, 5] = m4_2
     if return_details:
         return out, cx_off, cy_off, statuses
     return out
@@ -496,127 +423,24 @@ _compute_psf_shapes_batch = compute_psf_shapes_batch
 
 
 def _fourth_moments(image, moms, wcs=None):
-    r"""Fourth-Order Moments.
+    """Spin-2 fourth moments ``(M4_1, M4_2)`` and GalSim ``moments_rho4`` for one object.
 
-    @sc [label:frame] fourth-moments-single-frame
-    ``moms`` and the pixel-grid mapping must live in one frame. With ``wcs``,
-    ``moms`` comes from ``FindAdaptiveMom(use_sky_coords=True)`` on an image
-    carrying that same local WCS, and the whitening matrix is built from those
-    world-frame moments; mixing frames silently breaks the CCD-orientation
-    invariance that ``test_psf_fourth_moments_frame_invariant`` enforces.
-
-    Compute the spin-2 fourth-moment combinations and galsim's spin-0
-    ``moments_rho4`` for a single object, given its HSM adaptive-moment result.
-
-    The spin-2 combinations follow the PSFHOME convention: whiten the pixel grid
-    with the object's own second-moment matrix ``M`` (so a matched elliptical
-    Gaussian becomes a unit circle), Gaussian-weight it, form the centred
-    ``p + q = 4`` moments ``M_pq`` over the whitened coordinates ``(u, v)``, and
-    return ::
-
-        fourth_moment_1 = M_40 - M_04
-        fourth_moment_2 = 2 * (M_13 + M_31)
-
-    **Frame handling.** Whitening with the *symmetric* matrix square root
-    ``sqrt(inv(M))`` leaves the whitened axes aligned with the coordinate frame
-    in which ``M`` and the grid are built (it rescales along the object's
-    principal axes but does not rotate the frame). The spin-2 combinations are
-    therefore measured relative to *those* axes. To make them a property of the
-    sky and not of the CCD orientation, everything must live in one frame — the
-    world frame:
-
-    * ``moms`` comes from ``FindAdaptiveMom(use_sky_coords=True)``, so
-      ``observed_shape``, ``moments_sigma`` (arcsec) and ``moments_centroid``
-      are already in world ``(u, v)`` coordinates. ``M`` built from them is the
-      world-frame second-moment matrix.
-    * The pixel grid is mapped to world offsets about the centroid with the local
-      WCS Jacobian ``J``: ``world = J @ (pixel - true_center)``. galsim reports
-      ``moments_centroid`` relative to the stamp ``true_center``, so subtracting
-      it gives ``J @ (pixel - pixel_centroid)`` — the world offset from the
-      centroid, in the same arcsec units as ``M``.
-
-    The result is invariant under a re-orientation of the pixel frame (a
-    different WCS rotation viewing the same sky object) — the science guarantee
-    that motivates the sky-coordinate measurement. When ``wcs`` is ``None`` the
-    computation is done consistently in the pixel frame instead (the axes are
-    then the CCD axes and the result is *not* frame-invariant); this path exists
-    only for the pixel-frame branch.
-
-    Parameters
-    ----------
-    image : numpy.ndarray
-        Object postage stamp (PSF or star vignet), masked pixels already zeroed.
-    moms : galsim.hsm.ShapeData
-        Adaptive-moment result for ``image``. Measured with
-        ``use_sky_coords=True`` when ``wcs`` is provided.
-    wcs : galsim.JacobianWCS, optional
-        Local WCS at the object position, matching the one attached to the image
-        for the ``use_sky_coords`` measurement. ``None`` selects the pixel frame.
-
-    Returns
-    -------
-    tuple of float
-        ``(fourth_moment_1, fourth_moment_2, moments_rho4)``. On an HSM failure
-        (``moms.error_message`` set) the spin-2 terms are filled with ``0.0`` and
-        ``moments_rho4`` is passed through (``-1`` on failure); the accompanying
-        ``FLAG`` column is the source of truth for validity.
-
+    ``moms`` and ``wcs`` must share one coordinate frame: when ``wcs`` is
+    provided, ``moms`` comes from ``FindAdaptiveMom(use_sky_coords=True)`` on
+    an image carrying that local WCS so the result is frame-invariant.
     """
     if moms.error_message:
         return 0.0, 0.0, moms.moments_rho4
-
-    ny, nx = image.shape
-    # 1-indexed pixel-centre coordinates (galsim Image origin is (1, 1)).
-    y_grid, x_grid = _cached_mgrid_1based(ny, nx)
-
-    # Second-moment matrix M with det(M) = sigma**4, built in the measurement
-    # frame from the (distortion) ellipticity and size. In sky mode these are
-    # world-frame quantities, so M is the world-frame second-moment matrix.
-    e1 = moms.observed_shape.e1
-    e2 = moms.observed_shape.e2
-    sigma4 = moms.moments_sigma**4
-    c = (1 + e1) / (1 - e1)
-    M = np.zeros((2, 2))
-    M[1, 1] = np.sqrt(sigma4 / (c - 0.25 * e2**2 * (1 + c) ** 2))
-    M[0, 0] = c * M[1, 1]
-    M[0, 1] = M[1, 0] = 0.5 * e2 * (M[0, 0] + M[1, 1])
-
-    if wcs is not None:
-        # Map the pixel grid to world offsets about the world centroid.
-        x0 = 0.5 * (nx + 1)
-        y0 = 0.5 * (ny + 1)
-        pix = np.array([x_grid - x0, y_grid - y0])
-        jac = wcs.jacobian().getMatrix()  # [[dudx, dudy], [dvdx, dvdy]]
-        world = np.einsum("ij,jqp->iqp", jac, pix)
-        u = world[0] - moms.moments_centroid.x
-        v = world[1] - moms.moments_centroid.y
-    else:
-        # Pixel frame: offsets straight from the pixel-frame centroid.
-        u = x_grid - moms.moments_centroid.x
-        v = y_grid - moms.moments_centroid.y
-
-    # Whiten with the symmetric square root of inv(M) via closed-form 2x2 SPD
-    # formula (exact to machine precision without scipy.linalg.sqrtm).
-    det = M[0, 0] * M[1, 1] - M[0, 1] * M[1, 0]
-    inv_a = M[1, 1] / det
-    inv_d = M[0, 0] / det
-    inv_b = -M[0, 1] / det
-    s = np.sqrt(1.0 / det)
-    norm = np.sqrt(inv_a + inv_d + 2.0 * s)
-    sqrt_inv_M = np.array([[inv_a + s, inv_b], [inv_b, inv_d + s]]) / norm
-    std_pos = np.einsum("ij,jqp->iqp", sqrt_inv_M, np.array([u, v]))
-    std_x, std_y = std_pos[0], std_pos[1]
-
-    weight = np.exp(-0.5 * (std_x**2 + std_y**2))
-    image_weight = weight * image
-    normalization = np.sum(image_weight)
-
-    def _m(p, q):
-        return np.sum(image_weight * std_x**p * std_y**q) / normalization
-
-    fourth_moment_1 = _m(4, 0) - _m(0, 4)
-    fourth_moment_2 = 2 * (_m(1, 3) + _m(3, 1))
-    return fourth_moment_1, fourth_moment_2, moms.moments_rho4
+    m4_1, m4_2 = _whitened_fourth_moments(
+        np.asarray(image, dtype=float)[None],
+        np.array([moms.observed_shape.e1], dtype=float),
+        np.array([moms.observed_shape.e2], dtype=float),
+        np.array([moms.moments_sigma], dtype=float),
+        np.array([moms.moments_centroid.x], dtype=float),
+        np.array([moms.moments_centroid.y], dtype=float),
+        None if wcs is None else [wcs],
+    )
+    return float(m4_1[0]), float(m4_2[0]), moms.moments_rho4
 
 
 # One HSM shape row per object, in this order; ``_hsm_columns`` names them.
@@ -642,37 +466,13 @@ def _hsm_row(image, moms, wcs=None):
 
 
 def _hsm_columns(shapes, obj):
-    """Named ``HSM_*_<obj>`` columns from HSM shape rows.
-
-    @sc [label:schema] hsm-column-grammar
-    The only place the ``_HSM_ROW`` slot order meets the column grammar:
-    sigma is stored as ``T`` (``cs_util.size.sigma_to_T``), ``FLAG`` as int,
-    the fourth moments under ``M4_1``/``M4_2``/``RHO4``. Every writer in this
-    module (single-epoch, validation, multi-epoch) goes through here.
-
-    Parameters
-    ----------
-    shapes : numpy.ndarray
-        Shape rows, ``(n_obj, len(_HSM_ROW))`` or a single ``(len(_HSM_ROW),)``
-        row; a single row yields Python scalars.
-    obj : str
-        Object token: ``"PSF"``, ``"PSF_GAL"``, ``"PSF_GAL_ZEROFLUX"`` or
-        ``"STAR"``.
-
-    Returns
-    -------
-    dict
-        Column name -> values.
-
-    """
-    from cs_util import size as cs_size
-
+    """Named ``HSM_*_<obj>`` columns from HSM shape rows (``T = 2 * sigma^2``)."""
     shapes = np.asarray(shapes)
     col = {name: shapes[..., i] for i, name in enumerate(_HSM_ROW)}
     out = {
         f"HSM_G1_{obj}": col["G1"],
         f"HSM_G2_{obj}": col["G2"],
-        f"HSM_T_{obj}": cs_size.sigma_to_T(col["SIGMA"]),
+        f"HSM_T_{obj}": 2.0 * col["SIGMA"] ** 2,
         f"HSM_FLAG_{obj}": col["FLAG"].astype(int),
         f"HSM_M4_1_{obj}": col["M4_1"],
         f"HSM_M4_2_{obj}": col["M4_2"],
@@ -722,30 +522,11 @@ def psfex_monomials(groups, degrees):
 
 
 def reserve_star_stats(star_shapes, psf_shapes):
-    """Reserve-Star Statistics.
+    """Summarize reserve-star residuals as ``(n, median_dg, median_dT)``.
 
-    Summarise how well a CCD's PSF model predicts its reserve stars, the
-    held-out split PSFEx did not fit.
-
-    @sc [decision:star_selection_psf.psf_reserve_gate]
-    Only stars whose star and PSF HSM moments both succeeded count. A star's
-    ellipticity residual is the modulus ``|g_star - g_psf|`` of the
-    reduced-shear difference, its size residual ``|T_star - T_psf| / T_star``.
-    The CCD is summarised by their medians, which a few odd stars (a blend, a
-    cosmic ray) do not move and a model fitted to galaxies or damaged stars
-    does.
-
-    Parameters
-    ----------
-    star_shapes, psf_shapes : numpy.ndarray
-        HSM shape rows (``_HSM_ROW``) of the reserve stars and of the PSF
-        model at their positions, ``(n_star, len(_HSM_ROW))``.
-
-    Returns
-    -------
-    tuple
-        ``(n, median_dg, median_dT)``; the medians are NaN when ``n`` is 0.
-
+    Uses stars where both star and PSF HSM measurements succeeded, returning
+    the median reduced-shear residual ``|g_star - g_psf|`` and fractional size
+    residual ``|T_star - T_psf| / T_star`` (or NaN when ``n == 0``).
     """
     star = _hsm_columns(star_shapes, "STAR")
     psf = _hsm_columns(psf_shapes, "PSF")
@@ -762,25 +543,10 @@ def reserve_star_stats(star_shapes, psf_shapes):
 
 
 def reserve_gate_passes(n, median_dg, median_dT, max_dg, max_dT, ref_n=0):
-    """Reserve-Star Gate Verdict.
+    """Return True if reserve-star median residuals pass the acceptance thresholds.
 
-    @sc [decision:star_selection_psf.psf_reserve_gate]
-    A CCD's PSF model passes when neither median residual of
-    :func:`reserve_star_stats` exceeds its threshold. A model no reserve star
-    can measure (``n`` is 0) fails: nothing vouches for it.
-
-    When ``ref_n > 0``, thresholds for sparse CCDs with ``n < ref_n`` widen by
-    ``sqrt(ref_n / max(n, 3))`` to track the finite-sample scatter of the
-    sample median (e.g., under a 90/10 train/reserve split) while clamping the
-    widening factor below ``n = 3`` so severely broken models with 1–2 reserve
-    stars are still rejected. CCDs with ``n >= ref_n`` use ``max_dg`` and
-    ``max_dT`` unchanged.
-
-    Returns
-    -------
-    bool
-        ``True`` if the model passes
-
+    When ``ref_n > 0`` and ``n < ref_n``, thresholds widen by
+    ``sqrt(ref_n / max(n, 3))`` to account for finite-sample median scatter.
     """
     if n <= 0:
         return False
@@ -848,12 +614,7 @@ def evaluate_psfex(
     chrom_sed=None,
     w_log=None,
 ):
-    """PSFEx model stamps at CCD positions, or the sentinel of a declining gate.
-
-    The evaluation behind :meth:`PSFExInterpolator.interpsfex`, which documents
-    the parameters and the gates; ``star_thresh`` and ``chi2_thresh`` are the
-    interpolator's settings of the same name. ``pos`` are 1-indexed CCD pixels, as SExtractor's ``XWIN_IMAGE``.
-    """
+    """Evaluate native-pixel PSF stamps at 1-indexed CCD positions ``pos``, or return a gate sentinel."""
     try:
         st = os.stat(dotpsfpath)
     except OSError:
